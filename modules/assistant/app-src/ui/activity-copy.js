@@ -1,6 +1,8 @@
 import { ASSISTANT_WINDOW_COPY } from '../../shared/window-layout.js';
 
 export const ACTIVITY_COPY = {
+    planUpdated: '更新任务计划',
+    author: { user: '你', assistant: '小白助手' },
     statuses: {
         queued: '等待中',
         preparing: '准备中',
@@ -27,12 +29,30 @@ export const ACTIVITY_COPY = {
     unresolved: count => `${count} 项未完成或未确认`,
     allSucceeded: '全部成功',
     input: '消息',
+    continueLabel: '继续',
+    continueMessage: '基于已有结果继续',
+    runInterrupted: '本轮已中断',
+    noFinalAnswer: '工具执行已结束，模型没有给出最终答复。',
+    noAnswer: '模型没有给出答复。',
     context: '上下文',
     closeContext: '关闭上下文用量',
     contextUsage: label => `约 ${label} tokens`,
     contextPolicy: trigger => `达到 ${trigger}k 时，在下次请求前自动总结。`,
-    modelRetry: ({ kind, attempt, limit, delayMs }) => `${kind === 'refusal' ? '模型拒绝了本次请求' : '请求暂时失败'}，${(delayMs / 1000).toFixed(1)} 秒后重试（${attempt}/${limit}）`,
+    modelRetry: ({ kind, attempt, limit }) => {
+        const action = {
+            compatibility: '正在换一种方式重试',
+            refusal: '模型拒绝了请求，正在自动重试',
+            transient: '请求暂时失败，正在自动重试',
+        }[kind];
+        return `${action}（${attempt}/${limit}）`;
+    },
     modelRefused: '模型拒绝了本次请求，未返回可用答复。已完成的操作仍保留。',
+    patchFailure: {
+        missing_block_match: '没找到要替换的原文，文件保持原样。',
+        ambiguous_block_match: '这段原文在文件里出现了多次，需要选定位置。',
+        conflicting_patch_edits: '两处修改对同一位置给出了不同内容，文件保持原样。',
+    },
+    patchEdit: index => `第 ${index + 1} 处修改`,
     modelCooldown: ms => `模型服务要求等待 ${Math.ceil(ms / 1000)} 秒，本轮已停止自动重试。`,
     compacting: '正在压缩上下文…',
     compactionSkipped: '摘要没有缩短上下文，已保留原文继续。',
@@ -45,7 +65,8 @@ export const ACTIVITY_COPY = {
     summaryInvalid: '模型提交的摘要格式不完整',
     summaryTruncated: '模型生成的摘要被截断',
     summaryOverBudget: (used, limit) => `摘要输入估算为 ${used} tokens，超过可用输入预算 ${limit}，已停止发送`,
-    summaryFailed: reason => `历史压缩失败：${reason}。本次待压缩记录和原摘要已保留，可重试。`,
+    summaryFailed: (reason, presetName) => `历史压缩失败${presetName ? `（${presetName}）` : ''}：${reason}。本次待压缩记录和原摘要已保留，可重试。`,
+    compactionApiSaveFailed: '压缩设置保存失败。本次选择仍然生效，重新打开后需再选。',
     clearConversation: '清空对话',
     conversationCleared: '对话已清空，工作区已保留',
     clearFailed: reason => `对话清空失败：${reason}`,
@@ -53,8 +74,7 @@ export const ACTIVITY_COPY = {
     configLoadFailed: reason => `配置读取失败，请重新打开助手：${reason}`,
     sidebarToggle: collapsed => collapsed ? '打开文件目录' : '收起文件目录',
     apiSettings: 'API 配置',
-    closeApiSettings: '关闭 API 配置',
-    apiSummary: (preset, model) => `API 配置：${preset} · ${model}`,
+    apiSummary: (preset, model) => `${preset} · ${model}`,
     modelMissing: '未设置模型',
     closeAssistant: ASSISTANT_WINDOW_COPY.close,
     minimizeAssistant: ASSISTANT_WINDOW_COPY.minimize,

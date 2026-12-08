@@ -1,0 +1,27 @@
+import { API_PROTOCOL_LABEL } from '../../../agent-core/ui/settings-markup.js';
+
+export const COMPOSER_COPY = Object.freeze({
+    attach: '添加附件',
+    send: '发送',
+    stop: '终止',
+    actions: '操作',
+    modelPicker: `切换模型或${API_PROTOCOL_LABEL}`,
+    model: '模型',
+    provider: API_PROTOCOL_LABEL,
+    chooseModel: '选择模型',
+    noModels: '请先在 API 设置中拉取模型并保存预设。',
+    loadCard: '载入当前角色卡',
+    compact: '压缩聊天记录',
+    loadTitle: name => `载入《${name}》？`,
+    reloadTitle: name => `重新载入《${name}》？`,
+    discardedDrafts: '重新载入会覆盖这些未写回的修改：',
+    confirmLoad: '载入',
+    confirmReload: '重新载入',
+    confirmDiscard: '放弃修改并重新载入',
+    keepDrafts: '取消，保留修改',
+    confirmCompact: '压缩聊天记录？',
+    confirmCompactAction: '压缩',
+    loadingCard: '载入角色卡中',
+    cardLoaded: name => `已载入《${name}》 · 写卡技能已启用`,
+    noHistory: '没有可压缩的旧对话。',
+});

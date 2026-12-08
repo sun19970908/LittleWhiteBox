@@ -1,7 +1,9 @@
 import { AGENT_IMAGE_INPUT_COPY } from '../../agent-core/config.js';
+import { updateChromeIcon } from './ui/chrome-icons.js';
 
 export const ATTACHMENT_COPY = Object.freeze({
     imageInputDisabled: `当前 API 预设已关闭「${AGENT_IMAGE_INPUT_COPY.label}」。图片仍可预览，接下来的请求只发送文件名；需要模型看图时可在 API 预设中开启。`,
+    removeImage: name => `移除图片：${name}`,
 });
 const OMITTED_IMAGES_NOTE = names => `Image attachments (filenames only; image input is off for this model preset): ${JSON.stringify(names)}`;
 // Provider parts are transient. Let the meter remember a length against the chat
@@ -16,8 +18,10 @@ export function createAttachmentsManager(deps) {
         acceptedImageMimeTypes,
         maxImageAttachments,
         maxImageFileBytes,
+        getReservedAttachmentSlots = () => 0,
         isImageInputEnabled = () => true,
     } = deps;
+    let readingDraftImages = 0;
 
     function normalizeAttachment(item) {
         if (item?.kind !== 'image') return null;
@@ -51,11 +55,9 @@ export function createAttachmentsManager(deps) {
     function buildUserContentParts(message = {}, { imageInput = true } = {}) {
         const sources = Array.isArray(message.attachments) ? message.attachments : [];
         const parts = [];
-        const contextPrefix = String(message.contextPrefix || '').trim();
         const contentText = String(message.content || '').trim();
-        const finalText = [contextPrefix, contentText].filter(Boolean).join('\n\n');
-        if (finalText) {
-            parts.push({ type: 'text', text: finalText });
+        if (contentText) {
+            parts.push({ type: 'text', text: contentText });
         }
         if (!imageInput && sources.length) {
             const attachments = normalizeAttachments(sources);
@@ -116,7 +118,7 @@ export function createAttachmentsManager(deps) {
 
     function validateImageFiles(files) {
         const normalizedFiles = Array.isArray(files) ? files.filter(Boolean) : [];
-        const remainingSlots = Math.max(0, maxImageAttachments - state.draftAttachments.length);
+        const remainingSlots = Math.max(0, maxImageAttachments - state.draftAttachments.length - getReservedAttachmentSlots() - readingDraftImages);
         if (!remainingSlots) {
             return {
                 validFiles: [],
@@ -160,9 +162,10 @@ export function createAttachmentsManager(deps) {
             return reachedLimit || Boolean(rejectedReason);
         }
 
+        readingDraftImages += validFiles.length;
         try {
             const attachments = await Promise.all(validFiles.map((file) => createImageAttachmentFromFile(file)));
-            state.draftAttachments = [...state.draftAttachments, ...attachments].slice(0, maxImageAttachments);
+            state.draftAttachments = [...state.draftAttachments, ...attachments];
             render();
             if (rejectedReason || hadOverflow) {
                 showToast(rejectedReason || `最多只能附 ${maxImageAttachments} 张图片`);
@@ -171,6 +174,8 @@ export function createAttachmentsManager(deps) {
         } catch (error) {
             showToast(String(error?.message || '读取图片失败'));
             return true;
+        } finally {
+            readingDraftImages -= validFiles.length;
         }
     }
 
@@ -211,11 +216,13 @@ export function createAttachmentsManager(deps) {
             card.appendChild(meta);
 
             if (typeof options.onRemove === 'function') {
+                meta.title = attachment.name;
                 const removeButton = document.createElement('button');
                 removeButton.type = 'button';
                 removeButton.className = 'xb-assistant-attachment-remove';
-                removeButton.textContent = '×';
-                removeButton.title = '移除图片';
+                removeButton.title = ATTACHMENT_COPY.removeImage(attachment.name);
+                removeButton.setAttribute('aria-label', removeButton.title);
+                updateChromeIcon(removeButton, 'close');
                 removeButton.addEventListener('click', () => options.onRemove(index));
                 card.appendChild(removeButton);
             }

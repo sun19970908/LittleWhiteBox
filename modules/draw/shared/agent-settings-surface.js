@@ -3,6 +3,7 @@ import { getProviderLabel } from '../../agent-core/provider-resolution.js';
 import {
     loadSharedAgentSettings,
     saveSharedAgentSettings,
+    onSharedAgentSettingsSaved,
 } from '../../agent-core/settings-repository.js';
 import { createAgentSettingsPanel } from '../../agent-core/ui/settings-panel.js';
 import {
@@ -52,6 +53,7 @@ export function buildDrawAgentSettingsSurfaceMarkup(state = {}) {
         return `<div class="draw-agent-settings-state is-error"><i class="fa-solid fa-triangle-exclamation"></i><span>${escapeHtml(state.loadError)}</span><button type="button" data-draw-agent-settings-retry>重新读取</button></div>`;
     }
     return buildAgentSettingsPanelMarkup({
+            directProviderLabel: '直连 API',
             configSave: state.configSave,
             runtimeText: '',
             inlineToastText: state.inlineToastText,
@@ -74,7 +76,8 @@ export function createDrawAgentSettingsSurface(options = {}) {
         ? Math.max(0, Number(options.saveStateResetMs))
         : SAVE_STATE_RESET_MS;
     const loadSettings = options.loadSettings || (() => loadSharedAgentSettings(options));
-    const persistSettings = options.saveSettings || ((patch) => saveSharedAgentSettings(patch, options));
+    const source = Symbol('draw-agent-settings');
+    const persistSettings = options.saveSettings || ((patch) => saveSharedAgentSettings(patch, { ...options, source }));
     const state = {
         config: normalizeAgentConfig({}),
         configDraft: null,
@@ -131,6 +134,14 @@ export function createDrawAgentSettingsSurface(options = {}) {
             return { ok: true, config: confirmed };
         },
         getRuntimeSummaryText: buildRuntimeSummary,
+    });
+
+    const unsubscribe = !options.loadSettings && !options.saveSettings && onSharedAgentSettingsSaved((config, sender) => {
+        if (sender === source) return;
+        refreshSequence += 1;
+        state.loading = false;
+        state.loadError = '';
+        settingsPanel.acceptSavedConfig(config);
     });
 
     function clearResetTimer() {
@@ -280,6 +291,7 @@ export function createDrawAgentSettingsSurface(options = {}) {
 
     function destroy() {
         destroyed = true;
+        if (unsubscribe) unsubscribe();
         clearResetTimer();
         settingsPanel.destroy();
         boundRoot?.removeEventListener?.('click', handleRootClick);
