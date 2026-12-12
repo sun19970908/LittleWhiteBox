@@ -23,6 +23,7 @@ import {
     chat_metadata,
 } from "../../../../../../script.js";
 import * as chatHost from "../../../../../../script.js";
+import { callGenericPopup, POPUP_TYPE, POPUP_RESULT } from "../../../../../popup.js";
 import { EXT_ID, extensionFolderPath } from "../../core/constants.js";
 import { getSafeViewportStyles, observeViewport } from '../../shared/common/viewport.js';
 import { xbLog, CacheRegistry } from "../../core/debug-core.js";
@@ -165,6 +166,8 @@ import {
     saveChunks,
     saveChunkVectors,
     getStorageStats,
+    deleteChunksAtFloor,
+    deleteChunksFromFloor,
 } from "./vector/storage/chunk-store.js";
 
 import { getChunkBuildStatus } from "./vector/pipeline/chunk-builder.js";
@@ -1298,6 +1301,13 @@ async function handleGenerateVectors(mode = 'rebuild') {
     const release = guard.acquire('vector');
     if (!release) return;
     try {
+        // Guard against isolated vm-sliced tests that extract this handler alone.
+        if (mode === 'repair' && typeof findConfirmedChunkDrift === 'function') {
+            // 手动补齐也先确认：正文漂移只会失效列出的楼层，其余楼层不动。
+            const chat = [...(getContext()?.chat || [])];
+            await invalidateDriftedChunks(targetChatId, chat, await findConfirmedChunkDrift(targetChatId, chat, { force: true }));
+            if (!isCurrent()) return;
+        }
         const ready = ensureCurrentSources(null, { requireSummary: false });
         return await runVectorGenerationTask(
             {
@@ -1386,6 +1396,95 @@ function refreshEntityLexiconAndWarmup() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 正文漂移巡检：来源操作追不到的变化（多设备同步、备份恢复、停用期间编辑）
+// 会让已保存切片与正文脱节。命中后只失效列出的楼层，删除前必须经用户确认。
+// ═══════════════════════════════════════════════════════════════════════════
+const CHUNK_DRIFT_SCAN_INTERVAL_MS = 10 * 60 * 1000;
+const chunkDriftCheckedAt = new Map();
+const chunkDriftDismissed = new Map();
+let chunkDriftPrompt = null;
+
+async function findDriftedChunkFloors(chatId, chat) {
+    const stored = await getAllChunks(chatId);
+    const byFloor = new Map();
+    for (const chunk of stored) {
+        if (!Number.isInteger(chunk.floor) || chunk.floor < 0) continue;
+        if (!byFloor.has(chunk.floor)) byFloor.set(chunk.floor, []);
+        byFloor.get(chunk.floor).push(chunk);
+    }
+    const floors = [];
+    const beyond = [];
+    for (const [floor, rows] of byFloor) {
+        if (floor >= chat.length) { beyond.push(floor); continue; }
+        const current = chunkMessage(floor, chat[floor]);
+        // 顺序无关：同一楼层只比较 id 集合与文本哈希。
+        const matched = current.length === rows.length
+            && current.every(item => rows.some(row => row.chunkId === item.chunkId && row.textHash === item.textHash));
+        if (!matched) floors.push(floor);
+    }
+    return { floors: floors.sort((a, b) => a - b), beyond: beyond.sort((a, b) => a - b) };
+}
+
+async function confirmChunkDrift(chatId, floors, beyond) {
+    const all = [...floors, ...beyond];
+    const signature = `${chatId}|${all.join(',')}`;
+    if (chunkDriftDismissed.get(chatId) === signature) return false;
+    if (chunkDriftPrompt) return false;
+    const preview = all.slice(0, 20).join('、');
+    const message = `<b>检测到 ${all.length} 个楼层的切片与当前正文不一致</b><br><br>`
+        + `楼层：${preview}${all.length > 20 ? ' …' : ''}<br><br>`
+        + '只删除上面列出的楼层，未列出的楼层不受影响；随后用当前正文重新切片并重新嵌入。<br>'
+        + '常见原因：多设备同步、从备份恢复，或扩展停用期间改过正文。';
+    chunkDriftPrompt = callGenericPopup(message, POPUP_TYPE.CONFIRM, '', {
+        okButton: '失效并重建', cancelButton: '暂不处理',
+    });
+    let result;
+    try {
+        result = await chunkDriftPrompt;
+    } catch (error) {
+        xbLog.warn(MODULE_ID, '正文漂移确认弹窗失败', error);
+        return false;
+    } finally {
+        chunkDriftPrompt = null;
+    }
+    if (result === POPUP_RESULT.AFFIRMATIVE) {
+        chunkDriftDismissed.delete(chatId);
+        return true;
+    }
+    // 同一批楼层被拒绝后不再反复打扰；集合变化才重新询问。
+    chunkDriftDismissed.set(chatId, signature);
+    return false;
+}
+
+async function findConfirmedChunkDrift(chatId, chat, { force = false } = {}) {
+    if (!chat?.length || !getVectorConfig()?.enabled) return null;
+    const now = Date.now();
+    if (!force && now - (chunkDriftCheckedAt.get(chatId) || 0) < CHUNK_DRIFT_SCAN_INTERVAL_MS) return null;
+    chunkDriftCheckedAt.set(chatId, now);
+    let found;
+    try {
+        found = await findDriftedChunkFloors(chatId, chat);
+    } catch (error) {
+        xbLog.warn(MODULE_ID, '正文漂移检查失败', error);
+        return null;
+    }
+    if (!found.floors.length && !found.beyond.length) return null;
+    return await confirmChunkDrift(chatId, found.floors, found.beyond) ? found : null;
+}
+
+async function invalidateDriftedChunks(chatId, chat, drift) {
+    if (!drift) return 0;
+    let removed = 0;
+    for (const floor of drift.floors) {
+        if (floor >= chat.length) continue;
+        removed += await deleteChunksAtFloor(chatId, floor);
+    }
+    if (drift.beyond.length) await deleteChunksFromFloor(chatId, chat.length);
+    xbLog.warn(MODULE_ID, `正文漂移：失效楼层 ${[...drift.floors, ...drift.beyond].join(',') || '无'}（切片 ${removed} 条）`);
+    return removed;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // 延迟向量维护：AI 后只调度，5 秒后统一维护 L0/L1/L2，避免影响宿主收尾。
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -1402,6 +1501,8 @@ async function maybeRunDelayedVectorMaintenance(scheduledChatId = null) {
     }
 
     const pendingEntry = pendingVectorMaintenanceByChat.get(chatId);
+    // 漂移检查只读：先问用户，确认后在实际写入队列里失效，避免挡住主线程。
+    const chunkDrift = await findConfirmedChunkDrift(chatId, chat);
 
     let stats;
     let l0VectorStatus;
@@ -1480,6 +1581,7 @@ async function maybeRunDelayedVectorMaintenance(scheduledChatId = null) {
                 };
             }
             validateCurrentSources({ chat: chatSnapshot, atoms: getStateAtoms(), events: getSummaryStore()?.json?.events || [] });
+            await invalidateDriftedChunks(chatId, chatSnapshot, chunkDrift);
             const preparation = await runVectorMaintenance({
                 buildChunks: async () => {
                     chunkRepairAttempted = true;
