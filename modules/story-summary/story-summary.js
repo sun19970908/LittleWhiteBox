@@ -165,6 +165,9 @@ import {
     saveChunks,
     saveChunkVectors,
     getStorageStats,
+    getChunkVectorDescriptors,
+    getChunkGapFloors,
+    deleteChunksFromFloor,
 } from "./vector/storage/chunk-store.js";
 
 import { getChunkBuildStatus } from "./vector/pipeline/chunk-builder.js";
@@ -176,6 +179,9 @@ import { runVectorMaintenance } from "./vector/pipeline/vector-workflow.js";
 import { isL0FloorDeferred } from './vector/pipeline/l0-eligibility.js';
 import { createVectorMaintenanceScheduler } from './vector/pipeline/maintenance-scheduler.js';
 import { repairMissingChunks } from "./vector/pipeline/chunk-repair.js";
+import { selectChunksForRepair } from './vector/pipeline/chunk-repair-policy.js';
+import { collectChunkMaterials } from './vector/pipeline/chunk-materials.js';
+import { selectMissingStateVectorAtoms } from './vector/pipeline/state-vector-policy.js';
 import { maintainChunks, noteChunkInspection } from './vector/pipeline/chunk-maintenance.js';
 import {
     incrementalExtractAtoms,
@@ -4822,6 +4828,103 @@ function handleChatChange() {
     scheduleWithChatGuard(chatId => handleChatChanged(chatId, { reload: !!reloaded }), 80);
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 外部巡检 / 修复入口
+// 判定复用维护流水线的策略函数（材料收集、缺失选择、边界推进），外部脚本只做
+// 调度与展示：孤儿向量按持有机制保护，embedding 走回执，边界由 deleteChunksFromFloor
+// 推进，避免外部再复制一套哈希比较与清理规则。
+// ═══════════════════════════════════════════════════════════════════════════
+async function inspectVectorState() {
+    const chatId = getContext()?.chatId || '';
+    if (!chatId) return { code: 'no_active_chat' };
+    const vectorConfig = getVectorConfig();
+    const fingerprint = getEngineFingerprint(vectorConfig);
+    const chat = [...(getContext()?.chat || [])];
+    const meta = await getMeta(chatId);
+    const heldChunks = new Set(meta?.legacyHeld?.chunks || []);
+    const heldStates = new Set(meta?.legacyHeld?.states || []);
+    const heldEvents = new Set(meta?.legacyHeld?.events || []);
+    const endFloor = getMemorySourceEnd(chat);
+    const [chunks, chunkVectors, stateVectors, eventVectors, atoms, events, gapFloors] = await Promise.all([
+        getAllChunks(chatId),
+        getChunkVectorDescriptors(chatId),
+        getAllStateVectors(chatId),
+        getEventVectorDescriptors(chatId),
+        getStateAtoms(),
+        getSummaryStore()?.json?.events || [],
+        getChunkGapFloors(chatId, endFloor),
+    ]);
+    const materials = collectChunkMaterials(chat, chunks, chunkVectors);
+    const eligible = materials.filter(chunk => chunk.floor <= endFloor && !heldChunks.has(chunk.chunkId));
+    const storedIds = new Set(chunks.map(chunk => chunk.chunkId));
+    // 已保存材料拥有楼层：正文改动只有在材料失效后才会反映过来，故单独报出漂移楼层。
+    // 越界切片（聊天被截短后残留）不算漂移，单独计数交给按楼层失效处理。
+    const driftFloors = new Set();
+    let outOfRange = 0;
+    for (const chunk of chunks) {
+        if (!Number.isInteger(chunk.floor) || chunk.floor < 0 || chunk.floor >= chat.length) {
+            outOfRange += 1;
+            continue;
+        }
+        const current = chunkMessage(chunk.floor, chat[chunk.floor]).find(item => item.chunkId === chunk.chunkId);
+        if (!current || current.textHash !== chunk.textHash) driftFloors.add(chunk.floor);
+    }
+    const missingEventPairs = selectMissingEventVectorPairs(
+        events.filter(event => !heldEvents.has(event?.id)), eventVectors, fingerprint);
+    return {
+        chatId,
+        enabled: Boolean(vectorConfig?.enabled),
+        fingerprint,
+        fingerprintMismatch: Boolean(meta?.fingerprint && meta.fingerprint !== fingerprint),
+        lastChunkFloor: meta?.lastChunkFloor ?? -1,
+        sourceEnd: endFloor,
+        chatLength: chat.length,
+        chunks: {
+            stored: chunks.length,
+            vectors: chunkVectors.length,
+            missingVectors: selectChunksForRepair(eligible, chunkVectors, fingerprint).length,
+            missingMaterials: materials.filter(chunk => !storedIds.has(chunk.chunkId)).length,
+            gapFloors: [...gapFloors],
+            driftFloors: [...driftFloors].sort((a, b) => a - b),
+            outOfRange,
+            held: heldChunks.size,
+        },
+        states: {
+            atoms: atoms.length,
+            vectors: stateVectors.length,
+            missing: selectMissingStateVectorAtoms(atoms, stateVectors, fingerprint).length,
+            obsolete: orphanVectorIds(stateVectors, new Set(atoms.map(atom => atom.atomId)), 'atomId').length,
+            held: heldStates.size,
+        },
+        events: {
+            total: events.filter(event => buildEventVectorText(event)).length,
+            vectors: eventVectors.length,
+            missing: missingEventPairs.length,
+            held: heldEvents.size,
+        },
+    };
+}
+
+async function repairVectorsFromHost({ layers = ['L1', 'L0', 'L2'], retryFailed = false } = {}) {
+    const targetChatId = getContext()?.chatId || '';
+    if (!targetChatId) return { success: false, code: 'no_active_chat' };
+    if (guard.isAnyRunning('summary', 'anchor', 'vector')) return { success: false, code: 'busy' };
+    const release = guard.acquire('vector');
+    try {
+        const result = await runVectorGenerationTask({
+            chatId: targetChatId,
+            kind: 'missing-vector-repair',
+            operationId: VECTOR_GENERATION_OPERATION,
+            ready: ensureCurrentSources(null, { requireSummary: false }),
+        }, writeSession => repairVectorLayers(getVectorConfig(), targetChatId, writeSession, { layers, retryFailed }));
+        return result ?? { success: false, code: 'writer_closed' };
+    } catch (error) {
+        return { success: false, code: error?.code || 'vector_preparation_failed', error };
+    } finally {
+        release();
+    }
+}
+
 function installStorySummaryFacade() {
     if (typeof window === 'undefined') return;
     window.xiaobaixStorySummary = Object.freeze({
@@ -4870,6 +4973,11 @@ function installStorySummaryFacade() {
                 clearRecallRuntime,
                 refreshRecallRuntime,
                 getRecallRuntimeStats,
+            }),
+            vectorMaintenance: Object.freeze({
+                inspect: inspectVectorState,
+                repair: repairVectorsFromHost,
+                deleteChunksFromFloor,
             }),
         }),
     });

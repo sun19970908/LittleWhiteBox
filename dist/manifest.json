@@ -1,5 +1,5 @@
 {
-  "buildId": "81430d3c0700b39a639f",
+  "buildId": "a9655be37f596a7d4260",
   "entries": {
     "apps/assistant": {
       "file": "apps/assistant-DPqu9bD4.js",
@@ -363,9 +363,9 @@
         "shared/abort-utils-C76zWFGO.js",
         "shared/server-storage-D7nAWyPv.js",
         "shared/host-kQpNpz1J.js",
-        "shared/story-summary-CpyXVNYc.js",
+        "shared/story-summary-ePZKTHm7.js",
         "shared/generate-interceptor-DH2fC5Q9.js",
-        "shared/prompt-km20zPC_.js",
+        "shared/prompt-CLq33yXa.js",
         "shared/gallery-cache-Bi44szW_.js",
         "shared/scene-source-CHTSZ0jL.js",
         "shared/chat-message-image-markup-CX1M1igD.js",
@@ -440,7 +440,7 @@
       ],
       "dynamicImports": [
         "shared/gateway-C5gNnIok.js",
-        "shared/story-summary-CpyXVNYc.js",
+        "shared/story-summary-ePZKTHm7.js",
         "shared/assistant-CGjECq4q.js",
         "shared/tavern-Bt_25D1Q.js",
         "runtime/agent-core-DJZvoIq7.js",
@@ -2486,14 +2486,14 @@
       "dynamicImports": [],
       "css": []
     },
-    "shared/prompt-CCbELg84.js": {
+    "shared/prompt-CBX0olyz.js": {
       "imports": [
-        "shared/prompt-km20zPC_.js"
+        "shared/prompt-CLq33yXa.js"
       ],
       "dynamicImports": [],
       "css": []
     },
-    "shared/prompt-km20zPC_.js": {
+    "shared/prompt-CLq33yXa.js": {
       "imports": [
         "shared/preload-helper-BdDHxvum.js",
         "shared/constants-RJ4jNr01.js",
@@ -2514,7 +2514,7 @@
       ],
       "dynamicImports": [
         "shared/server-storage-D7nAWyPv.js",
-        "shared/prompt-km20zPC_.js"
+        "shared/prompt-CLq33yXa.js"
       ],
       "css": []
     },
@@ -3129,7 +3129,14 @@
       "dynamicImports": [],
       "css": []
     },
-    "shared/story-summary-CpyXVNYc.js": {
+    "shared/story-summary-DT-V-2va.js": {
+      "imports": [
+        "shared/story-summary-ePZKTHm7.js"
+      ],
+      "dynamicImports": [],
+      "css": []
+    },
+    "shared/story-summary-ePZKTHm7.js": {
       "imports": [
         "shared/preload-helper-BdDHxvum.js",
         "shared/constants-RJ4jNr01.js",
@@ -3139,7 +3146,7 @@
         "shared/abort-utils-C76zWFGO.js",
         "shared/generate-interceptor-DH2fC5Q9.js",
         "shared/domain-CcihfKr8.js",
-        "shared/prompt-km20zPC_.js",
+        "shared/prompt-CLq33yXa.js",
         "shared/viewport-DmQ4kouW.js",
         "shared/fflate-hYMfZMEi.js",
         "shared/identifier-BmY7aKNz.js",
@@ -3169,13 +3176,6 @@
         "runtime/agent-core-DJZvoIq7.js",
         "shared/projection-B4uAPAFr.js"
       ],
-      "css": []
-    },
-    "shared/story-summary-YFp6Vd0w.js": {
-      "imports": [
-        "shared/story-summary-CpyXVNYc.js"
-      ],
-      "dynamicImports": [],
       "css": []
     },
     "shared/streaming-generation-Bt_v63XC.js": {
