@@ -57,6 +57,7 @@ function fixture({ failedPhase = null, preparationError = null, mismatch = false
         memoryMaintenance: { chat: { get identity() { return context.owner; } },
             results: async () => ({ chatId: context.chatId, index: { status: 'ready', count: 0 }, state: { status: 'idle' }, items: [] }) },
         document: { getElementById: () => ({}) }, isTrustedMessage: () => true,
+        confirmChunkDrift: async () => true,
         xbLog: { error() {}, warn() {} }, MODULE_ID: 'manual-retry-fixture',
     });
     return { boundary, calls, remaining, blocked, context };

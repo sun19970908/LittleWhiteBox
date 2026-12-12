@@ -23,6 +23,7 @@ import {
     chat_metadata,
 } from "../../../../../../script.js";
 import * as chatHost from "../../../../../../script.js";
+import { callGenericPopup, POPUP_TYPE } from "../../../../../popup.js";
 import { EXT_ID, extensionFolderPath } from "../../core/constants.js";
 import { getSafeViewportStyles, observeViewport } from '../../shared/common/viewport.js';
 import { xbLog, CacheRegistry } from "../../core/debug-core.js";
@@ -151,6 +152,7 @@ import { getEntityVocabulary } from "./vector/retrieval/entity-lexicon.js";
 import {
     getMeta,
     updateMeta,
+    getAllChunks,
     saveEventVectors as saveEventVectorsToDb,
     getEventVectorDescriptors,
     clearEventVectors,
@@ -160,6 +162,8 @@ import {
     saveChunks,
     saveChunkVectors,
     getStorageStats,
+    deleteChunksAtFloor,
+    deleteChunksFromFloor,
 } from "./vector/storage/chunk-store.js";
 
 import { getChunkBuildStatus } from "./vector/pipeline/chunk-builder.js";
@@ -190,6 +194,7 @@ import {
 
 // vector io
 import { chunkMessage } from './vector/pipeline/chunk-text.js';
+import { isUserHidden } from './data/message-visibility.js';
 import { buildRAggregateText } from './vector/pipeline/state-vector-input.js';
 import { inputDigest } from './vector/utils/vector-input-digest.js';
 import { exportVectors, importVectors, backupToServer, restoreFromServer, fetchManifest, deleteServerBackup, isDeleteUnsupportedError, getBackupFilename } from "./vector/storage/vector-io.js";
@@ -1264,7 +1269,49 @@ async function reportVectorRepairResult(targetChatId, result) {
     return result;
 }
 
+/** 手动补全前的正文漂移闸门：来源操作追不到多设备同步，只有确认后才失效列出的楼层。 */
+async function confirmChunkDrift(chatId) {
+    const chat = [...(getContext()?.chat || [])];
+    const identity = getChatIdentity(getContext());
+    if (!chat.length) return true;
+    const byFloor = new Map();
+    for (const row of await getAllChunks(chatId)) {
+        const list = byFloor.get(row.floor);
+        if (list) list.push(row);
+        else byFloor.set(row.floor, [row]);
+    }
+    const floors = [...byFloor]
+        .filter(([floor, rows]) => {
+            if (floor < chat.length && isUserHidden(chat[floor])) return false;
+            const current = floor < chat.length ? chunkMessage(floor, chat[floor]) : [];
+            return current.length !== rows.length
+                || current.some(item => !rows.some(row => row.chunkId === item.chunkId && row.textHash === item.textHash));
+        })
+        .map(([floor]) => floor)
+        .sort((a, b) => a - b);
+    if (!floors.length) return true;
+    const choice = await callGenericPopup(
+        `<b>${floors.length} 个楼层的切片与正文不一致</b><br>楼层：${floors.slice(0, 30).join('、')}${floors.length > 30 ? ' …' : ''}<br><br>删除会用当前正文重建这些楼层，其他楼层不动。`,
+        POPUP_TYPE.TEXT, '', {
+            okButton: false,
+            cancelButton: false,
+            // 2 = 删除并补全，3 = 忽略并补全；直接关闭弹窗按取消处理。
+            customButtons: [
+                { text: '删除并补全', result: 2 },
+                { text: '忽略并补全', result: 3 },
+                { text: '取消补全', result: 0 },
+            ],
+        });
+    if (choice !== 2) return choice === 3;
+    if (getChatIdentity(getContext()) !== identity) return false;
+    if (floors.some(floor => floor >= chat.length)) await deleteChunksFromFloor(chatId, chat.length);
+    for (const floor of floors) if (floor < chat.length) await deleteChunksAtFloor(chatId, floor);
+    xbLog.warn(MODULE_ID, `正文漂移：已失效 ${floors.length} 楼切片（${floors.slice(0, 20).join(',')}）`);
+    return true;
+}
+
 async function repairVectorsNow(vectorCfg, targetChatId, writeSession) {
+    if (!await confirmChunkDrift(targetChatId)) return { success: false, cancelled: true, repaired: 0, failures: [] };
     const result = await repairVectorLayers(vectorCfg, targetChatId, writeSession, {
         retryFailed: true,
         onStage: phase => postToFrame({ type: 'VECTOR_GEN_PROGRESS', phase, current: 0, total: 0, message: `检查 ${phase} 缺漏...` }),

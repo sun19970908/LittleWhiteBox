@@ -252,6 +252,7 @@ function repairAll() {
         repairMissingChunks: mod.repairMissingChunks, vectorizeMissingStateAtoms: mod.pipeline.vectorizeMissingStateAtoms,
         trackVectorActivity: async (_options, run) => run({ update() {} }),
         postToFrame() {}, addChunkDocuments() {}, scheduleLexicalWarmup() {},
+        confirmChunkDrift: async () => true,
         isChatStale: chatId => host.context.chatId !== chatId, sendVectorStatsToFrame: async () => {},
         executeSlashCommand: async () => {}, shouldNotifyMemoryFailure: () => true,
         formatSafeFailure: code => code, getVectorFailureAdvice: code => code,
