@@ -1,0 +1,1 @@
+import{t as e}from"./js-sha256-CjrkMIxL.js";function n({atom:t}){const r=String(t?.semantic||"").trim();return t?.atomId&&r?{id:t.atomId,digest:e(r)}:null}function a(t,r){return n({atom:t})?.digest===r.digest?{anchor:!0,text:t.semantic.trim()}:{anchor:!0,status:t?"changed":"removed"}}export{a as n,n as t};

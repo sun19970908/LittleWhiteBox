@@ -4,6 +4,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { parseHTML } from 'linkedom';
 import { buildDrawAgentSettingsSurfaceMarkup, createDrawAgentSettingsSurface } from '../agent-settings-surface.js';
 import { buildAgentSettingsPanelMarkup } from '../../../agent-core/ui/settings-markup.js';
+import { mergeSharedAgentSettings } from '../../../agent-core/settings-repository.js';
 
 // Product contract from 4bec3cc5: drawing uses the repository-wide Agent API
 // dropdown and actions, not the drawable parameter presets' sortable list.
@@ -53,8 +54,8 @@ for (const [operation, editing] of [
             getRoot: () => root,
             loadSettings: async () => { loads += 1; return stored; },
             saveSettings: patch => new Promise(resolve => {
-                submitted = structuredClone(patch);
-                finishSave = () => { stored = patch; resolve({ ok: true, config: patch }); };
+                submitted = mergeSharedAgentSettings(stored, patch);
+                finishSave = () => { stored = submitted; resolve({ ok: true, config: stored }); };
             }),
         });
         t.after(() => {
@@ -74,12 +75,15 @@ for (const [operation, editing] of [
         await surface.refresh();
         if (editing === 'before') edit('unsaved');
         assert.equal(root.querySelector('#xb-assistant-preset-select').tagName, 'SELECT');
-        assert.deepEqual(Array.from(root.querySelectorAll('#xb-assistant-preset-select option')).map(option => option.value), ['A', 'B']);
+        assert.deepEqual(Array.from(root.querySelectorAll('#xb-assistant-preset-select option')).map(option => option.value).filter(Boolean), ['A', 'B']);
         assert.equal(root.querySelector('#xb-assistant-preset-list'), null);
-        click({
+        if (operation === 'delete') {
+            const remove = root.querySelector('#xb-assistant-delete-preset');
+            remove.value = 'B';
+            remove.dispatchEvent(new window.Event('change'));
+        } else click({
             rename: '#xb-assistant-rename-preset',
             create: '#xb-assistant-new-preset',
-            delete: '#xb-assistant-delete-preset',
         }[operation]);
         if (editing === 'during' || editing === 'reverted') edit('unsaved');
         if (editing === 'reverted') edit('saved');
@@ -97,6 +101,7 @@ for (const [operation, editing] of [
         }
         finishSave();
         await nextTurn();
+        if (operation === 'create') assert.equal(stored.currentPresetName, 'C');
         const dirty = editing !== 'none' && editing !== 'reverted';
         assert.equal(surface.getState().configDirty, dirty);
         assert.deepEqual(stored, submitted);

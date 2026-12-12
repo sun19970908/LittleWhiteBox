@@ -1,4 +1,4 @@
-import { AGENT_SETTINGS_CONFIG_VERSION, DEFAULT_PERMISSION_MODE, normalizePermissionMode, normalizePresetName } from './config.js';
+import { AGENT_SETTINGS_CONFIG_VERSION, DEFAULT_PERMISSION_MODE, normalizeAgentSettings, normalizeAgentPreset, normalizePermissionMode, normalizePresetName } from './config.js';
 import { DEFAULT_MODEL_LIST_AUTH } from './model-list-auth.js';
 
 export const ASSISTANT_PERMISSION_KEY = 'permissionMode';
@@ -52,26 +52,85 @@ function upgradeSettingsV1(value) {
 // Remove with v1/v2 import support. No credentials or generation fields change.
 export function upgradeAgentSettings(value = {}) {
     if (value.configVersion === AGENT_SETTINGS_CONFIG_VERSION) return value;
-    const previous = [2, 3, 4].includes(value.configVersion) ? value : upgradeSettingsV1(value);
+    // v6 already persisted named bindings. v7 also persisted independent forms.
+    // Remove these readers when settings from these releases are no longer accepted.
+    if (value.configVersion === 6) return normalizeAgentSettings(value);
+    if (value.configVersion === 7) return upgradeRoleFormsV7(value);
+    const previous = [2, 3, 4, 5].includes(value.configVersion) ? value : upgradeSettingsV1(value);
     const resetDiscovery = preset => ({ ...preset, modelListAuth: DEFAULT_MODEL_LIST_AUTH });
     const current = { ...previous };
     delete current.jsApiPermission;
     const upgradePreset = ({ permissionMode: _legacyPermission, ...preset }) =>
         previous.configVersion === 2 ? resetDiscovery(preset) : preset;
-    return {
+    return upgradeRoleBindingsV5({
         ...current,
-        configVersion: AGENT_SETTINGS_CONFIG_VERSION,
+        configVersion: 5,
         presets: Object.fromEntries(Object.entries(previous.presets || {}).filter(([, preset]) =>
             preset && typeof preset === 'object').map(([name, preset]) => [name, upgradePreset(preset)])),
         ...(previous.delegateConfig ? { delegateConfig: upgradePreset(previous.delegateConfig) } : {}),
-    };
+    });
+}
+
+// v7: keep every named preset. Only distinct, otherwise unrepresented forms
+// need a new entry. Never overwrite a named preset or activate a disabled role.
+function upgradeRoleFormsV7(value) {
+    const presets = { ...value.presets };
+    const names = new Map(Object.entries(presets).map(([name, preset]) => [JSON.stringify(normalizeAgentPreset(preset)), name]));
+    function migrate(name, form, label, enabled = true) {
+        const bound = name && Object.hasOwn(presets, name) ? name : '';
+        let match = '';
+        if (form && Object.keys(form).length) {
+            const key = JSON.stringify(normalizeAgentPreset(form));
+            // v7 ran the saved form, even when its named template was stale.
+            // Prefer the original name among identical copies.
+            match = bound && JSON.stringify(normalizeAgentPreset(presets[bound])) === key ? bound : names.get(key);
+            if (!match) {
+                match = label;
+                for (let i = 2; Object.hasOwn(presets, match); i++) match = `${label} ${i}`;
+                presets[match] = form;
+                names.set(key, match);
+            }
+        }
+        return enabled ? match || bound : '';
+    }
+    return normalizeAgentSettings({
+        ...value, presets,
+        currentPresetName: migrate(value.currentPresetName, value.mainConfig, '主 API'),
+        delegatePresetName: migrate(value.delegatePresetName, value.delegateConfig, '分身 API', value.delegateConfigured !== false),
+        logisticsPresetName: migrate(value.logisticsPresetName, value.logisticsConfig, '后勤 API'),
+    });
+}
+
+// Frozen v5: named main presets, an independent delegateConfig and logisticsConfig.
+// Convert at the saved-settings boundary; remove with v1–v5 import support.
+function upgradeRoleBindingsV5(value) {
+    const { delegateConfig, delegateConfigured, logisticsConfig, ...current } = value;
+    const presets = Object.keys(current.presets).length ? current.presets : normalizeAgentSettings({}).presets;
+    const main = current.currentPresetName || Object.keys(presets)[0];
+    const baseName = Object.hasOwn(presets, current.delegatePresetName) ? current.delegatePresetName : main;
+    const base = presets[baseName];
+    const independent = delegateConfig && Object.keys(delegateConfig).length ? { ...base, ...delegateConfig } : null;
+    const configured = delegateConfigured === true || delegateConfigured !== false && (
+        baseName !== main || independent && JSON.stringify(normalizeAgentPreset(independent)) !== JSON.stringify(normalizeAgentPreset(base))
+    );
+    return upgradeRoleFormsV7({ ...current, presets, currentPresetName: main,
+        ...(delegateConfig && {
+            tavilyApiKey: current.tavilyApiKey || delegateConfig.tavilyApiKey,
+            tavilyBaseUrl: current.tavilyBaseUrl || delegateConfig.tavilyBaseUrl,
+        }),
+        delegateConfig: independent || (configured ? base : null),
+        delegateConfigured: Boolean(configured),
+        delegatePresetName: independent ? '' : baseName,
+        logisticsConfig,
+        logisticsPresetName: '',
+    });
 }
 
 // Permission was preset-owned in v1–v4. v1–v3 also had a JS gate;
 // a disabled gate must not turn into unconfirmed JS execution during upgrade.
 // Remove legacy extraction when these settings files are no longer supported.
 export function readLegacyAssistantPermissionMode(legacy = {}) {
-    if (legacy.configVersion === AGENT_SETTINGS_CONFIG_VERSION
+    if ([5, 6, 7, AGENT_SETTINGS_CONFIG_VERSION].includes(legacy.configVersion)
         || (legacy.configVersion !== 4 && legacy.jsApiPermission !== 'allow')) return normalizePermissionMode();
     const activeName = normalizePresetName(legacy.currentPresetName);
     const presets = Object.fromEntries(Object.entries(legacy.presets || {}).filter(([, preset]) =>

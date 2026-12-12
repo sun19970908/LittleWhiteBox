@@ -5,7 +5,7 @@ import { compileDefinition } from '../definition/compile.js';
 import { equipmentExample } from '../definition/example.js';
 import { initialize, settle } from '../engine/settle.js';
 import { buildDescriptionView, buildUpdateView } from '../model/views.js';
-import { getInputSchema, getTools } from '../model/tools.js';
+import { getInputSchema, getTools, writeExample } from '../model/tools.js';
 import { buildUpdateTask } from '../model/prompts.js';
 import { APPROVAL, GUIDE_RESULT, HANDOFF, MANUSCRIPT_RESULT, REQUIREMENTS_RESULT, WORK_REQUIREMENTS } from '../../updater/handoff.js';
 import { correctionTask } from '../../updater/correction.js';
@@ -45,26 +45,104 @@ test('K9: V5 supplies four ordered exchanges with payloads mounted in tool descr
 
 // DeepSeek thinking with tools rejects replayed calls without reasoning; the Agent layer
 // derives it from each platform-supplied call's text, so V5 must be sendable with thinking.
-test('K9: V5 exchanges are sendable to DeepSeek with provider-default thinking', async t => {
-    const compiled = compileDefinition(equipmentExample()), start = accepted(await initialize(compiled));
-    const task = buildUpdateTask(compiled, start.state, { target: { floor: 2, swipeId: 0 }, messages: [] });
-    const bodies: { messages: { tool_calls?: unknown[], reasoning_content?: string }[] }[] = [];
+for (const provider of ['openai-compatible', 'anthropic']) {
+    test(`K9: V5 exchanges are sendable to DeepSeek via ${provider} with provider-default thinking`, async t => {
+        const compiled = compileDefinition(equipmentExample()), start = accepted(await initialize(compiled));
+        const task = buildUpdateTask(compiled, start.state, { target: { floor: 2, swipeId: 0 }, messages: [] });
+        type Block = { type: string, thinking?: string, id?: string, tool_use_id?: string };
+        const bodies: { thinking?: unknown, messages: { tool_calls?: unknown[], reasoning_content?: string, content: Block[] | string }[] }[] = [];
+        t.mock.method(globalThis, 'fetch', async (input: RequestInfo, init?: RequestInit) => {
+            const request = new Request(input, init);
+            assert.equal(new URL(request.url).hostname, 'offline.invalid');
+            bodies.push(await request.json());
+            if (provider === 'anthropic') {
+                return Response.json({ id: 'fixture', type: 'message', role: 'assistant', stop_reason: 'end_turn',
+                    content: [{ type: 'text', text: 'done' }] });
+            }
+            return Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'done' } }] });
+        });
+        const settings = agentCore.normalizeAgentSettings({ currentPresetName: 'offline', presets: { offline: {
+            provider, model: 'deepseek-v4-flash', apiKey: 'offline-fixture', baseUrl: 'https://offline.invalid',
+            toolMode: 'native', maxTokens: 64, reasoning: { mode: 'inherit' } } } });
+        const { api } = createPublicAgentApi({ isEnabled: () => true, loadSettings: () => settings, loadCore: async () => agentCore });
+        const session = await api.openSession();
+        await session.chat(task);
+        session.dispose();
+        assert.equal(bodies.length, 1);
+        assert.equal(bodies[0].thinking, undefined);
+        if (provider === 'anthropic') {
+            const { messages } = bodies[0];
+            let calls = 0;
+            for (const [index, { content }] of messages.entries()) {
+                assert.ok(Array.isArray(content));
+                const call = content.find(block => block.type === 'tool_use');
+                if (!call) {continue;}
+                calls++;
+                const [thought] = content;
+                assert.equal(thought.type, 'thinking');
+                assert.ok(thought.thinking?.trim());
+                const result = messages[index + 1].content;
+                assert.ok(call.id && Array.isArray(result));
+                assert.equal(result[0].tool_use_id, call.id);
+            }
+            assert.equal(calls, 4);
+            return;
+        }
+        const replayed = bodies[0].messages.filter(message => message.tool_calls);
+        assert.equal(replayed.length, 4);
+        for (const message of replayed) {assert.ok(message.reasoning_content?.trim());}
+    });
+}
+
+test('the simplified wire example submits a real operation and settlement survives reload', async t => {
+    const bundle = equipmentExample(), host = fixture(), compiled = compileDefinition(bundle);
+    accepted(await host.service.enable(bundle));
+    const state = host.saved().state;
+    const task = buildUpdateTask(compiled, state, { messages: [] }, 'after', { example: await writeExample(compiled, state, 'after') });
+    const settings = agentCore.normalizeAgentSettings({ currentPresetName: 'offline', presets: { offline: {
+        provider: 'openai-compatible', model: 'fixture', apiKey: 'offline-fixture',
+        baseUrl: 'https://offline.invalid', toolMode: 'native-simple', maxTokens: 128,
+    } } });
+    const { api } = createPublicAgentApi({ isEnabled: () => true, loadSettings: () => settings, loadCore: async () => agentCore });
+    const preview = (await api.previewWireTools!(task))!;
+    let requests = 0;
     t.mock.method(globalThis, 'fetch', async (input: RequestInfo, init?: RequestInit) => {
         const request = new Request(input, init);
         assert.equal(new URL(request.url).hostname, 'offline.invalid');
-        bodies.push(await request.json());
-        return Response.json({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'done' } }] });
+        requests++;
+        const body = await request.json();
+        assert.deepEqual(body.tools, preview);
+        const declaration = body.tools.find((tool: { function: { name: string } }) => tool.function.name === 'write');
+        const example = JSON.parse(declaration.function.description.split('\n').at(-1));
+        return Response.json({ choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: '',
+            tool_calls: [{ id: 'example', type: 'function', function: { name: 'write', arguments: JSON.stringify(example) } }],
+        } }] });
     });
-    const settings = agentCore.normalizeAgentSettings({ currentPresetName: 'offline', presets: { offline: {
-        provider: 'openai-compatible', model: 'deepseek-v4-flash', apiKey: 'offline-fixture', baseUrl: 'https://offline.invalid',
-        toolMode: 'native', maxTokens: 64, reasoning: { mode: 'inherit' } } } });
-    const { api } = createPublicAgentApi({ isEnabled: () => true, loadSettings: () => settings, loadCore: async () => agentCore });
     const session = await api.openSession();
-    await session.chat(task);
-    session.dispose();
-    const replayed = bodies[0].messages.filter(message => message.tool_calls);
-    assert.equal(replayed.length, 4);
-    for (const message of replayed) {assert.ok(message.reasoning_content?.trim());}
+    t.after(() => session.dispose());
+    const result = await session.chat(task);
+    assert.equal(result.completion, 'complete');
+    assert.deepEqual(result.toolCalls.map(call => call.name), ['write']);
+    const { state: batch } = JSON.parse(result.toolCalls[0].arguments);
+    const saves = host.counts().saves;
+    accepted(await host.service.apply(batch));
+    assert.equal(requests, 1);
+    assert.equal(host.counts().saves, saves + 1);
+    const saved = host.saved();
+    const restored = fixture();
+    restored.load(saved);
+    assert.equal((restored.saved().state as { hero: { health: number } }).hero.health, 79);
+});
+
+// A model-visible example must settle on this card, including its current
+// limits. An unusable example must not invite an unnecessary correction call.
+test('a legal starting state at its lower bound gets no invalid damage example', async () => {
+    const bundle = equipmentExample();
+    const hero = (bundle.definition.schema as { properties: { hero: { properties: { health: { minimum: number } } } } }).properties.hero;
+    hero.properties.health.minimum = 1;
+    (bundle.definition.initial.hero as JsonObject).health = 1;
+    const compiled = compileDefinition(bundle), state = accepted(await initialize(compiled)).state;
+    assert.equal(await writeExample(compiled, state, 'after'), undefined);
 });
 
 // K2/K9: provider-compatible paths retain their shape; forbidden writes publish nothing

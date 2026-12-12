@@ -6,6 +6,7 @@ import { buildAgentSettingsPanelMarkup } from '../ui/settings-markup.js';
 import { installSelectValue } from './helpers/select-value.js';
 import { reactive } from 'vue';
 import { normalizeAgentConfig } from '../config.js';
+import { mergeSharedAgentSettings } from '../settings-repository.js';
 import { createAgentSettingsPanel } from '../ui/settings-panel.js';
 import { createPresetListKit } from '../../draw/shared/preset-list-kit.js';
 
@@ -24,7 +25,7 @@ function fixture(t, saveRename, layout = 'list', wrapState = value => value) {
     const storage = new Map();
     window.localStorage = { getItem: key => (storage.has(key) ? storage.get(key) : null), setItem: (key, value) => storage.set(key, String(value)) };
     const state = wrapState({ config: normalizeAgentConfig({
-        currentPresetName: 'A', delegatePresetName: 'A',
+        currentPresetName: 'A', delegatePresetName: 'B', logisticsPresetName: 'A',
         webProvider: 'tavily',
         presets: { A: {}, B: {} },
     }) });
@@ -36,7 +37,7 @@ function fixture(t, saveRename, layout = 'list', wrapState = value => value) {
         render: () => panel.syncConfigToForm(document.body),
         saveConfig(request) {
             requests.push(request);
-            saves.push(structuredClone(request.payload));
+            saves.push(structuredClone(request.config));
             return saves.length === 1 ? saveRename() : { ok: true };
         },
     });
@@ -64,7 +65,10 @@ function fixture(t, saveRename, layout = 'list', wrapState = value => value) {
             input.value = window.prompt();
             input.dispatchEvent(new window.Event('focusout', { bubbles: true }));
         },
-        delete: () => click(layout === 'list' ? '[data-preset-action="delete"][data-preset-id="A"]' : '#xb-assistant-delete-preset'),
+        delete() {
+            if (layout === 'list') click('[data-preset-action="delete"][data-preset-id="B"]');
+            else this.change('xb-assistant-delete-preset', 'B');
+        },
         create: () => click('#xb-assistant-new-preset'),
         save: () => click('#xb-assistant-save'),
         name: () => document.querySelector('#xb-assistant-preset-name').value,
@@ -95,6 +99,10 @@ for (const layout of ['list', 'select']) {
         for (const ok of [true, false]) {
             test(`${layout}: ${operation} ${ok ? 'success' : 'failure'} waits for matching host receipt`, async t => {
                 const h = fixture(t, () => undefined, layout);
+                if (operation === 'delete') {
+                    h.state.config.delegatePresetName = '';
+                    h.panel.syncConfigToForm(h.document.body);
+                }
                 h.edit('draft-before-save');
                 h[operation]();
                 assert.deepEqual(Object.keys(h.state.config.presets), ['A', 'B']);
@@ -109,20 +117,21 @@ for (const layout of ['list', 'select']) {
                 if (!ok) {
                     assert.deepEqual(Object.keys(persisted.presets), ['A', 'B']);
                     assert.equal(persisted.currentPresetName, 'A');
-                    assert.equal(persisted.presets.A.model, 'draft-during-save');
+                    assert.equal(persisted.presets[persisted.currentPresetName].model, 'draft-during-save');
                 } else if (operation === 'rename') {
                     assert.deepEqual(Object.keys(persisted.presets), ['Renamed', 'B']);
-                    assert.equal(persisted.delegatePresetName, 'Renamed');
-                    assert.equal(persisted.presets.Renamed.model, 'draft-during-save');
-                } else if (operation === 'delete') {
-                    assert.deepEqual(Object.keys(persisted.presets), ['B']);
-                    assert.equal(persisted.currentPresetName, 'B');
                     assert.equal(persisted.delegatePresetName, 'B');
+                    assert.equal(persisted.logisticsPresetName, 'Renamed');
+                    assert.equal(persisted.presets[persisted.currentPresetName].model, 'draft-during-save');
+                } else if (operation === 'delete') {
+                    assert.deepEqual(Object.keys(persisted.presets), ['A']);
+                    assert.equal(persisted.currentPresetName, 'A');
+                    assert.equal(persisted.delegatePresetName, '');
                 } else {
                     assert.deepEqual(Object.keys(persisted.presets), ['A', 'Renamed', 'B']);
                     assert.equal(persisted.currentPresetName, 'Renamed');
                     assert.equal(h.saves[0].presets.Renamed.model, 'draft-before-save');
-                    assert.equal(persisted.presets.Renamed.model, 'draft-during-save');
+                    assert.equal(persisted.presets[persisted.currentPresetName].model, 'draft-during-save');
                 }
             });
         }
@@ -136,16 +145,17 @@ for (const [kind, wrapState] of [['plain', value => value], ['reactive', reactiv
         const h = fixture(t, () => undefined, 'select', wrapState);
         h.change('xb-assistant-web-provider', 'exa');
         h.change('xb-assistant-preset-select', 'B');
-        h.rename();
         assert.equal(h.saves[0].webProvider, 'tavily');
-        assert.equal(h.saves[0].currentPresetName, 'A');
+        assert.equal(h.saves[0].currentPresetName, 'B');
         h.panel.completePresetSave(h.requests[0].requestId, { ok: true, config: h.saves[0] });
+        h.rename();
         await nextTurn();
+        assert.equal(h.saves[1].webProvider, 'tavily');
         assert.equal(h.state.configDraft.webProvider, 'exa');
         assert.equal(h.state.configDirty, true);
         h.save();
-        assert.equal(h.saves[1].webProvider, 'exa');
-        assert.equal(h.saves[1].currentPresetName, 'Renamed');
+        assert.equal(h.saves[2].webProvider, 'exa');
+        assert.equal(h.saves[2].currentPresetName, 'Renamed');
     });
 }
 
@@ -161,7 +171,7 @@ for (const [failure, saveRename] of [
         await nextTurn();
         assert.equal(h.name(), 'A');
         assert.equal(h.state.configDraft.currentPresetName, 'A');
-        assert.equal(h.state.configDraft.delegatePresetName, 'A');
+        assert.equal(h.state.configDraft.delegatePresetName, 'B');
         h.save();
         assert.deepEqual(Object.keys(h.saves[1].presets), ['A', 'B']);
         assert.equal(h.saves[1].currentPresetName, 'A');
@@ -178,7 +188,7 @@ test('rename failure preserves edits made while persistence was pending', async 
     await nextTurn();
     assert.equal(h.name(), 'A');
     assert.equal(h.state.configDraft.currentPresetName, 'A');
-    assert.equal(h.state.configDraft.delegatePresetName, 'A');
+    assert.equal(h.state.configDraft.delegatePresetName, 'B');
     h.save();
     assert.deepEqual(Object.keys(h.saves[1].presets), ['A', 'B']);
     assert.equal(h.saves[1].presets.A.model, 'edited-during-save');
@@ -204,14 +214,50 @@ const pressOnHandle = (h, name, key) => {
     return event;
 };
 
+// Lost presets / credentials: an editor that opened first may rename A, but it
+// must keep newer contents, unrelated names, bindings and global keys.
+test('rename applies to the latest library and the next save keeps the remote edits', t => {
+    const h = fixture(t, () => undefined, 'select');
+    const original = h.panel.getSavedConfig();
+    const latest = mergeSharedAgentSettings(original, { presets: {
+        ...original.presets, A: { ...original.presets.A, model: 'remote-A' }, C: { model: 'remote-C' },
+    }, exaApiKey: 'remote-key', delegatePresetName: 'C' });
+    h.rename();
+    const persisted = mergeSharedAgentSettings(latest, h.requests[0].payload);
+    assert.deepEqual(Object.keys(persisted.presets), ['Renamed', 'B', 'C']);
+    assert.equal(persisted.presets.Renamed.model, 'remote-A');
+    assert.equal(persisted.delegatePresetName, 'C');
+    assert.equal(persisted.logisticsPresetName, 'Renamed');
+    assert.equal(persisted.exaApiKey, 'remote-key');
+    h.panel.completePresetSave(h.requests[0].requestId, { ok: true, config: persisted });
+    assert.equal(h.document.querySelector('#xb-assistant-model').value, 'remote-A');
+    h.edit('local-model'); h.save();
+    const next = mergeSharedAgentSettings(persisted, h.requests[1].payload);
+    assert.equal(next.presets.Renamed.model, 'local-model');
+    assert.equal(next.presets.C.model, 'remote-C');
+    assert.equal(next.delegatePresetName, 'C');
+});
+
+// Lost bindings: a preset that another page has since assigned to logistics
+// cannot be deleted by a page that still shows it as unused.
+test('a preset assigned since the menu opened is protected from deletion', t => {
+    const h = fixture(t, () => undefined, 'select');
+    h.state.config.delegatePresetName = '';
+    h.panel.syncConfigToForm(h.document.body);
+    h.delete();
+    const latest = mergeSharedAgentSettings(h.panel.getSavedConfig(), { logisticsPresetName: 'B' });
+    assert.throws(() => mergeSharedAgentSettings(latest, h.requests[0].payload));
+    assert.ok(Object.hasOwn(latest.presets, 'B'));
+});
+
 test('list: rows follow the config order with the current preset marked; picking a row switches the preset', async t => {
     const h = fixture(t, () => ({ ok: true }));
     assert.deepEqual(rowNames(h.document), ['A', 'B']);
     assert.equal(h.document.querySelector('.preset-row.selected').dataset.presetId, 'A');
     h.document.querySelector('.preset-row[data-preset-id="B"]').dispatchEvent(new h.window.Event('click', { bubbles: true }));
     assert.equal(h.document.querySelector('.preset-row.selected').dataset.presetId, 'B');
-    assert.equal(h.state.config.currentPresetName, 'B');
-    assert.equal(h.saves.length, 0); // 点选只切换表单，不落盘
+    assert.equal(h.state.configDraft.currentPresetName, 'B');
+    assert.equal(h.saves[0].currentPresetName, 'B');
 });
 
 test('list: the collapse button shows only the current preset (no drag handle) and the choice is remembered', t => {

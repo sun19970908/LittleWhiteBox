@@ -12,9 +12,11 @@ function settings(overrides = {}) {
     return normalizeAgentSettings({
         currentPresetName: 'main',
         presets: { main: { provider: 'openai-compatible', model: 'fixture-main', apiKey: '', temperature: 0.37, maxTokens: 4321,
-            toolMode: 'native', reasoning: { mode: 'off', output: 'hide' } } },
-        delegateConfigured: true,
-        delegateConfig: { provider: 'google', model: 'gemini-2.5-pro', apiKey: 'delegate-secret-fixture' },
+            toolMode: 'native', reasoning: { mode: 'off', output: 'hide' } },
+        delegate: { provider: 'google', model: 'gemini-2.5-pro', apiKey: 'delegate-secret-fixture' },
+        logistics: { provider: 'anthropic', baseUrl: 'https://logistics.invalid', model: 'budget', apiKey: 'logistics-secret-fixture' } },
+        delegatePresetName: 'delegate',
+        logisticsPresetName: 'logistics',
         tavilyApiKey: 'tavily-secret-fixture', exaApiKey: 'exa-secret-fixture',
         ...overrides,
     });
@@ -100,15 +102,25 @@ test('sessions snapshot shared settings once, resolve explicit roles and lazily 
     assert.equal(h.configs[1].provider, 'google');
     assert.equal(h.configs[1].model, 'gemini-2.5-pro');
     assert.equal(h.coreLoads(), 1);
-    session.dispose(); delegate.dispose();
+    const logistics = await h.api.openSession({ api: 'logistics' });
+    saved.logisticsPresetName = saved.currentPresetName;
+    await logistics.chat(input());
+    assert.equal(h.configs[2].baseUrl, 'https://logistics.invalid');
+    assert.equal(h.configs[2].apiKey, 'logistics-secret-fixture');
+    assert.equal(h.configs[2].model, 'budget');
+    session.dispose(); delegate.dispose(); logistics.dispose();
 });
 
-test('delegateConfigured must be exactly true; explicit delegate never silently inherits main', async () => {
-    for (const flag of [false, undefined, 'true', 1]) {
+test('an unconfigured form never uses another API', async () => {
+    for (const [role, key, code] of [
+        ['delegate', 'delegatePresetName', 'AGENT_DELEGATE_NOT_CONFIGURED'],
+        ['logistics', 'logisticsPresetName', 'AGENT_LOGISTICS_NOT_CONFIGURED'],
+    ]) {
         const saved = settings();
-        saved.delegateConfigured = flag;
+        saved[key] = '';
         const h = harness({ settings: saved });
-        await rejectsCode(h.api.openSession({ api: 'delegate' }), 'AGENT_DELEGATE_NOT_CONFIGURED');
+        await rejectsCode(h.api.openSession({ api: role }), code);
+        await rejectsCode(h.api.previewWireTools(input(), { api: role }), code);
         assert.equal(h.coreLoads(), 0);
         const main = await h.api.openSession({ api: 'main' });
         main.dispose();
@@ -417,6 +429,7 @@ test('status is a sanitized settings-only projection without provider probes or 
         enabled: true,
         main: { configured: true, provider: 'openai-compatible', model: 'fixture-main' },
         delegate: { configured: true, provider: 'google', model: 'gemini-2.5-pro' },
+        logistics: { configured: true, provider: 'anthropic', model: 'budget' },
         web: { configured: true, provider: 'tavily' },
     });
     assert.equal(h.coreLoads(), 0);

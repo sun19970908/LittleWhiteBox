@@ -2,11 +2,12 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, toRaw } from 'vue';
 import { normalizeAgentConfig } from '../../../../agent-core/config.js';
 import { createAgentSettingsPanel } from '../../../../agent-core/ui/settings-panel.js';
-import { buildAgentSettingsPanelMarkup } from '../../../../agent-core/ui/settings-markup.js';
+import { buildAgentSettingsPanelMarkup, syncAgentSettingsPanelFeedback } from '../../../../agent-core/ui/settings-markup.js';
 import '../../../../agent-core/ui/settings-surface.css';
 import type { XiaobaiOsAppProps } from '../../../shell/app-contract.js';
 import type { AgentApiClientState, AgentApiConnectionResult } from '../types.js';
 import './agent-api.css';
+import { OS_AGENT_SCOPE } from '../../../capabilities/agent/execution.js';
 import { observeBackgroundTask } from '../../../../../shared/common/async-errors.js';
 
 
@@ -15,6 +16,7 @@ type SaveRequest = { requestId: string; payload?: UnknownRecord };
 type Panel = {
     getActiveProviderConfigFromForm: (root: ParentNode) => UnknownRecord;
     syncConfigToForm: (root: ParentNode) => void;
+    acceptSavedConfig: (config: UnknownRecord) => void;
     bindSettingsPanelEvents: (root: ParentNode) => void;
     completePresetSave: (requestId: string, outcome: { ok: boolean; config?: UnknownRecord }) => boolean;
 };
@@ -43,7 +45,6 @@ const panelState = reactive({
 });
 
 const configReady = computed(() => clientState.value.status === 'ready' && panelState.config !== null);
-const presetCount = computed(() => Object.keys((panelState.config?.presets as UnknownRecord) || {}).length);
 const connectionBusy = computed(() => connectionStatus.value === 'testing');
 
 function describeError(error: unknown): string {
@@ -63,6 +64,7 @@ function scheduleSaveFeedbackReset(): void {
 }
 
 async function handleSaveConfig(request: SaveRequest): Promise<void> {
+    if (saveResetTimer) {clearTimeout(saveResetTimer);}
     const patch = request.payload || {};
     panelState.configSave = { status: 'saving', requestId: '', error: '' };
     panelState.inlineToastText = '正在保存设置…';
@@ -119,6 +121,10 @@ const panel = createAgentSettingsPanel({
     state: panelState,
     render: renderPanel,
     saveConfig: handleSaveConfig,
+    showToast(message: string) {
+        panelState.inlineToastText = message;
+        renderPanel();
+    },
     pullModels,
     describeError,
 }) as Panel;
@@ -126,25 +132,30 @@ const panel = createAgentSettingsPanel({
 function renderPanel(): void {
     const root = panelRoot.value;
     if (!root || !panelState.config) {return;}
-    // eslint-disable-next-line no-unsanitized/property -- This markup is produced by the first-party Agent Core form renderer.
-    root.innerHTML = buildAgentSettingsPanelMarkup({
+    if (!root.firstElementChild) {
+        // eslint-disable-next-line no-unsanitized/property -- This markup is produced by the first-party Agent Core form renderer.
+        root.innerHTML = buildAgentSettingsPanelMarkup({
+            showAssistantPermissions: false,
+            executionScope: OS_AGENT_SCOPE,
+            showWebSettings: true,
+        });
+        panel.bindSettingsPanelEvents(root);
+    }
+    if (panelState.configFormSyncPending) {
+        panel.syncConfigToForm(root);
+        panelState.configFormSyncPending = false;
+    }
+    syncAgentSettingsPanelFeedback(root, {
         configSave: panelState.configSave,
         inlineToastText: panelState.inlineToastText,
-        showAssistantPermissions: false,
-        showDelegateSettings: false,
-        showWebSettings: true,
-        canDeletePreset: presetCount.value > 1,
     });
-    panel.syncConfigToForm(root);
-    panel.bindSettingsPanelEvents(root);
 }
 
 function applyClientState(next: AgentApiClientState): void {
     clientState.value = structuredClone(next);
     if (next.status === 'ready' && next.config) {
-        panelState.config = normalizeAgentConfig(next.config);
-        panelState.configDraft = null;
-        panelState.configDirty = false;
+        if (panelState.config) {panel.acceptSavedConfig(next.config);}
+        else {panelState.config = normalizeAgentConfig(next.config);}
         panelState.configFormSyncPending = true;
     }
     observeBackgroundTask(nextTick(renderPanel), { source: import.meta.url, operation: "applyClientState" });
@@ -191,7 +202,6 @@ onBeforeUnmount(() => {
             <div class="agent-api-content">
                 <header class="agent-api-header">
                     <h1>API 设置</h1>
-                    <p>与小白助手等功能共用主预设</p>
                 </header>
 
                 <section v-if="clientState.status === 'loading'" class="agent-api-state" aria-live="polite">

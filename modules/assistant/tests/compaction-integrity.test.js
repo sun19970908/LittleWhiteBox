@@ -21,12 +21,12 @@ const cycle = (id, size = 6000) => {
     ...calls.map(call => ({ role: 'tool', toolCallId: call.id, toolName: call.name, content: `${id}:` + 'x'.repeat(size / 2) }))];
 };
 
-function harness({ messages, summary = '', threshold = 2500, inputLimit = 5000, provider = 'anthropic', respond = () => summaryResult('memory'), saveResult,
+function harness({ messages, summary = '', threshold = 2500, inputLimit = 5000, provider = 'anthropic', model, respond = () => summaryResult('memory'), saveResult,
     format = () => ({}) } = {}) {
     const state = { messages: [{ role: 'user', content: 'Continue the card.' }, ...(messages || Array.from({ length: 5 }, (_, i) => cycle(`c${i}`)).flat())],
         compactions: summary ? [{ summary }] : [], archivedSkillIds: [], contextStats: {} };
     const requests = [], saved = [];
-    const providerConfig = { provider, maxTokens: 1000 };
+    const providerConfig = { provider, model, maxTokens: 1000 };
     const controller = createHistoryCompactionController({ createRequestRetry: () => createModelRequestRetry({ wait: async () => {} }), state, render() {}, persistSession() { saved.push(structuredClone(state)); return saveResult; }, showToast() {},
         getActiveProviderConfig: () => providerConfig, formatToolResultDisplay: format, buildTextWithAttachmentSummary: text => text,
         compactionThreshold: () => threshold, requestInputLimit: () => inputLimit,
@@ -83,6 +83,35 @@ test('an archived web page still identifies exactly where to resume the same fet
     const args = JSON.parse(next[0].content);
     assert.deepEqual(args, { reference, offset: nextOffset });
     assert.ok(pages.read(args).data.text.includes('END-OF-SOURCE'));
+});
+
+// 丢失证据：压缩模型须收到原始结论与出处之间的对应关系，以及所请求的子页和结构化判断。
+test('archived web receipts give the summarizer their complete source evidence', async () => {
+    const url = 'https://example.org/report';
+    const search = { ok: true, query: 'results', results: [{ url }],
+        output: { content: { score: 7 }, grounding: [{ field: 'score', citations: [{ url: url + '/table' }] }] },
+        decisions: { accepted: { answer: true } } };
+    const fetch = { ok: true, results: [{ url, subpages: [{ url: url + '/appendix', text: 'A supporting passage.' }] }] };
+    const messages = [ [TOOL_NAMES.WEB_SEARCH, search], [TOOL_NAMES.WEB_FETCH, fetch] ].flatMap(([name, value]) => [
+        { role: 'assistant', toolCalls: [{ id: name, name, arguments: '{}' }] },
+        { role: 'tool', toolCallId: name, toolName: name, content: JSON.stringify(value) },
+    ]);
+    const h = harness({ messages: [...messages, ...cycle('newer', 15000)], format: formatToolResultDisplay });
+    await h.run();
+    const source = h.requests.map(summarySource).join('\n');
+    for (const receipt of [search, fetch]) assert.ok(source.includes(JSON.stringify(receipt)));
+});
+
+// A partial DeepSeek tool turn after compaction can reject the very next request.
+test('DeepSeek Messages keeps native thinking and its signature with retained calls on disk and in the next request', async () => {
+    const recent = cycle('recent', 400);
+    const h = harness({ model: 'relay/deepseek-v4-flash', messages: [...cycle('big', 12000), ...recent] });
+    const result = await h.run(new AbortController().signal);
+    assert.equal(h.saved.length, 1);
+    for (const messages of [result, h.saved[0].messages]) {
+        assert.deepEqual(messages.find(m => m.role === 'assistant').providerPayload.anthropicContent,
+            recent[0].providerPayload.anthropicContent);
+    }
 });
 
 // Lost evidence / paid rereads: price the complete batch as it will be replayed after compaction.

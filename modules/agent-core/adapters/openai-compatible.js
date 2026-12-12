@@ -20,6 +20,9 @@ import {
 } from '../reasoning-capabilities.js';
 import { isReasoningOutputVisible } from '../reasoning-config.js';
 import { prepareGeminiRelayRequest } from './gemini-relay.js';
+import { deepSeekToolIntent } from './deepseek-tool-history.js';
+import { NATIVE_SIMPLE } from '../provider-resolution.js';
+import { assertSimpleNativeCallBatch, assertSimpleNativeFragments, decodeSimpleNativeResult, prepareSimpleNativeTools, simpleNativeReplayCalls } from './simple-native-tools.js';
 import {
     scanAssistantText,
     decodeTextToolCalls,
@@ -332,10 +335,6 @@ function getReplayableToolCalls(message = {}) {
     return [];
 }
 
-function shouldForceDeepSeekReasoningContent(model = '') {
-    return /deepseek/i.test(String(model || ''));
-}
-
 export function isClaudeLikeModel(model = '') {
     return /claude/i.test(String(model || ''));
 }
@@ -428,12 +427,6 @@ export function normalizeFinalClaudeLikeMessageRole(messages = [], model = '') {
     ));
 }
 
-export const TOOL_HISTORY_REASONING_MISSING = Object.freeze({
-    code: 'AGENT_TOOL_HISTORY_REASONING_MISSING',
-    message: 'DeepSeek 思考模式下调用工具时，历史里每次工具调用都必须带非空思考内容；'
-        + '有一条工具调用既无思考也无说明文字。请为该条助手消息补上说明文字，或关闭思考。',
-});
-
 /**
  * A Gemini batch is signed as a whole: real replies sign only the first parallel call.
  * Only a batch without any signature (caller-built or another model's) gets the marker.
@@ -465,14 +458,11 @@ function signUnsignedGeminiToolCalls(message, model = '') {
  * text came from a turn that did not think and is replayed as returned.
  */
 function completeToolCallReasoning(message, model, { thinkingWithTools, nativeReply }) {
-    if (!message.tool_calls?.length || !shouldForceDeepSeekReasoningContent(model)) return message;
+    if (!message.tool_calls?.length || resolveModelFamily(model) !== 'deepseek') return message;
     if (typeof message.reasoning_content === 'string' && message.reasoning_content) return message;
     if (!thinkingWithTools) return { ...message, reasoning_content: '' };
     const text = typeof message.content === 'string' ? message.content : '';
-    if (!text.trim() && !nativeReply) {
-        throw Object.assign(new Error(TOOL_HISTORY_REASONING_MISSING.message), { code: TOOL_HISTORY_REASONING_MISSING.code });
-    }
-    return { ...message, reasoning_content: text.trim() ? text : '' };
+    return { ...message, reasoning_content: nativeReply && !text.trim() ? '' : deepSeekToolIntent(text) };
 }
 
 function projectToolCallReplay(message, model, options) {
@@ -634,7 +624,8 @@ export function buildNativeMessages(task, model = '', { preserveReasoningContent
         const preserved = isAssistantMessage ? normalizeOpenAICompatibleMessage(message) : null;
         const preservedToolCalls = Array.isArray(preserved?.tool_calls) ? preserved.tool_calls : [];
         // 签名调用必须原样回放（含 id 与 extra_content），不能被上层重建的 tool_calls 覆盖。
-        const hasPreservedSignedToolCalls = preservedToolCalls.length > 0 && hasSignedToolCalls(preserved);
+        const usePreservedToolCalls = preservedToolCalls.length > 0
+            && (hasSignedToolCalls(preserved) || simpleNativeReplayCalls(message.providerPayload)?.length);
 
         // Replay the full provider message within the current tool loop. Earlier turns
         // normally keep only content/tool calls; the direct DeepSeek thinking adapter
@@ -642,7 +633,7 @@ export function buildNativeMessages(task, model = '', { preserveReasoningContent
         if (shouldReplayFullNativeMessage(preserved, index, lastUserIndex)) {
             collectedMessages.push(projectToolCallReplay({
                 ...preserved,
-                ...(topLevelToolCalls.length && !hasPreservedSignedToolCalls ? {
+                ...(topLevelToolCalls.length && !usePreservedToolCalls ? {
                     tool_calls: topLevelToolCalls,
                 } : {}),
             }, model, { thinkingWithTools: preserveReasoningContent, nativeReply: true }));
@@ -662,7 +653,7 @@ export function buildNativeMessages(task, model = '', { preserveReasoningContent
             baseMessage.tool_call_id = message.tool_call_id;
         }
 
-        if (hasPreservedSignedToolCalls) {
+        if (usePreservedToolCalls) {
             baseMessage.tool_calls = preservedToolCalls;
         } else if (topLevelToolCalls.length) {
             baseMessage.tool_calls = topLevelToolCalls;
@@ -954,7 +945,7 @@ function appendStreamToolCalls(target, toolCalls = []) {
     });
 }
 
-export function accumulateStreamedAssistantSnapshot(target, choice = {}) {
+export function accumulateStreamedAssistantSnapshot(target, choice = {}, simpleNative) {
     if (!target || !choice || typeof choice !== 'object') return;
 
     Object.entries(choice).forEach(([key, value]) => {
@@ -965,6 +956,7 @@ export function accumulateStreamedAssistantSnapshot(target, choice = {}) {
     const delta = isPlainObject(choice.delta) ? choice.delta : {};
     Object.entries(delta).forEach(([key, value]) => {
         if (key === 'tool_calls') {
+            if (simpleNative) assertSimpleNativeFragments(value, target.tool_calls, streamToolIndexes.get(target.tool_calls));
             appendStreamToolCalls(target, value);
             return;
         }
@@ -1151,6 +1143,7 @@ export class OpenAICompatibleAdapter {
     buildRequestBody(
         task,
         effectiveReasoning = resolveTaskReasoning('openai-compatible', this.config, task.reasoning),
+        simpleNative = this.config.toolMode === NATIVE_SIMPLE ? prepareSimpleNativeTools(task) : undefined,
     ) {
         const reasoning = effectiveReasoning;
         const toolMode = this.config.toolMode || 'native';
@@ -1167,7 +1160,8 @@ export class OpenAICompatibleAdapter {
             preserveReasoningContent: deepSeekThinkingWithTools,
             replayAllNativeMessages: modelFamily === 'claude',
         });
-        const prepared = prepareGeminiRelayRequest(this.config.model, nativeTools, messages, isTaggedMode);
+        const wireTools = simpleNative?.tools ?? nativeTools;
+        const prepared = prepareGeminiRelayRequest(this.config.model, wireTools, messages, isTaggedMode);
         const body = {
             model: this.config.model,
             messages: modelFamily === 'claude' ? applyClaudePromptCaching(prepared.messages) : prepared.messages,
@@ -1229,7 +1223,7 @@ export class OpenAICompatibleAdapter {
         };
     }
 
-    async streamNativeChatCompletions(task, body, effectiveReasoning) {
+    async streamNativeChatCompletions(task, body, effectiveReasoning, simpleNative) {
         const url = `${String(this.config.baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '')}/chat/completions`;
         const response = await fetch(url, {
             method: 'POST',
@@ -1271,7 +1265,7 @@ export class OpenAICompatibleAdapter {
             lastModel = payload?.model || lastModel;
             if (payload?.usage) usage = payload.usage;
             const choice = payload?.choices?.[0];
-            accumulateStreamedAssistantSnapshot(assistantSnapshot, choice);
+            accumulateStreamedAssistantSnapshot(assistantSnapshot, choice, simpleNative);
             if (choice?.finish_reason) {
                 lastFinishReason = choice.finish_reason;
             }
@@ -1295,6 +1289,7 @@ export class OpenAICompatibleAdapter {
             }, effectiveReasoning);
         });
 
+        if (simpleNative) assertSimpleNativeCallBatch(assistantSnapshot.tool_calls);
         assertSignedToolCallsIntact(assistantSnapshot);
         const providerPayload = buildProviderPayload(assistantSnapshot);
         const standardToolCalls = getStreamedSnapshotToolCalls(assistantSnapshot);
@@ -1324,25 +1319,27 @@ export class OpenAICompatibleAdapter {
     async chat(task) {
         const sent = {};
         try {
-            return await this.runChat(task, sent);
+            const simpleNative = this.config.toolMode === NATIVE_SIMPLE ? prepareSimpleNativeTools(task) : undefined;
+            const result = await this.runChat(task, sent, simpleNative);
+            return decodeSimpleNativeResult(result, simpleNative);
         } catch (error) {
             throw attachRequestInspection(error, sent.requestInspection);
         }
     }
 
-    async runChat(task, sent) {
+    async runChat(task, sent, simpleNative) {
         const effectiveReasoning = resolveTaskReasoning('openai-compatible', this.config, task.reasoning);
         const toolMode = this.config.toolMode || 'native';
         const isTaggedMode = toolMode === 'tagged-json' && Array.isArray(task.tools) && task.tools.length > 0;
         const shouldUseStreaming = typeof task.onStreamProgress === 'function';
-        const body = this.buildRequestBody(task, effectiveReasoning);
+        const body = this.buildRequestBody(task, effectiveReasoning, simpleNative);
         const requestInspection = this.inspectRequest(task, { body, effectiveReasoning });
         sent.requestInspection = requestInspection;
         const createRequest = request => request(body);
         if (shouldUseStreaming) {
             if (!isTaggedMode) {
                 const result = await createRequest((requestBody) => (
-                    this.streamNativeChatCompletions(task, requestBody, effectiveReasoning)
+                    this.streamNativeChatCompletions(task, requestBody, effectiveReasoning, simpleNative)
                 ));
                 return {
                     ...result,
@@ -1436,6 +1433,7 @@ export class OpenAICompatibleAdapter {
 
         const choice = response.choices?.[0] || {};
         const message = choice.message || {};
+        if (simpleNative) assertSimpleNativeCallBatch(message.tool_calls);
         assertSignedToolCallsIntact(message);
         const thoughts = extractThoughtsFromMessage(message, choice);
         const standardToolCalls = buildToolCallResultsFromOpenAI(message.tool_calls || []);

@@ -1,7 +1,7 @@
-import { normalizeAgentSettings } from '../../../agent-core/config.js';
-import { resolveActiveProviderConfig } from '../../../agent-core/provider-resolution.js';
+import { resolveOsAgentProvider } from './execution.js';
 import {
     loadSharedAgentSettings,
+    onSharedAgentSettingsSaved,
     saveSharedAgentSettings,
 } from '../../../agent-core/settings-repository.js';
 import { AssistantStorage } from '../../../../core/server-storage.js';
@@ -30,6 +30,7 @@ export interface XiaobaiOsAgentSession {
 
 export interface XiaobaiOsAgentGateway {
     loadConfig: () => Promise<UnknownRecord>;
+    subscribeConfig: (listener: (config: UnknownRecord) => void) => () => void;
     saveConfig: (patch: UnknownRecord) => Promise<UnknownRecord>;
     openSession: (config: unknown) => Promise<XiaobaiOsAgentSession>;
     run: (request: XiaobaiOsAgentRunRequest & { config: unknown }) => Promise<UnknownRecord>;
@@ -41,15 +42,19 @@ export interface XiaobaiOsAgentGateway {
 }
 
 export function createXiaobaiOsAgentGateway(): XiaobaiOsAgentGateway {
+    const source = Symbol('xiaobai-os-agent-api');
     const gateway: XiaobaiOsAgentGateway = {
         loadConfig: async () => await loadSharedAgentSettings({ storage: AssistantStorage }),
+        subscribeConfig: listener => onSharedAgentSettingsSaved((config, sender) => {
+            if (sender !== source) {listener(config);}
+        }),
         saveConfig: async (patch: UnknownRecord) => await saveSharedAgentSettings(patch, {
+            source,
             storage: AssistantStorage,
             silent: false,
         }) as UnknownRecord,
         async openSession(configValue) {
-            const config = normalizeAgentSettings(configValue || {});
-            const providerConfig = resolveActiveProviderConfig(config);
+            const providerConfig = resolveOsAgentProvider(configValue);
             const session = (await loadXiaobaiOsAgentBridge()).openXiaobaiOsAgentSession(providerConfig);
             return Object.freeze({
                 providerConfig: providerConfig as UnknownRecord,

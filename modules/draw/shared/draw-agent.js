@@ -1,5 +1,7 @@
 import { ScenePlannerError } from './scene-plan-contract.js';
 import { normalizeAgentConfig } from '../../agent-core/config.js';
+import { DRAW_AGENT_SCOPE } from './agent-execution.js';
+import { executionApi } from '../../agent-core/api-roles.js';
 import {
     isSillyTavernProvider,
     resolveActiveProviderConfig,
@@ -95,8 +97,10 @@ function resolveDrawProviderConfig(rawSettings, timeout) {
     let providerConfig;
     try {
         settings = normalizeAgentConfig(rawSettings || {});
-        assertCurrentPreset(rawSettings, settings);
+        const role = executionApi(settings, DRAW_AGENT_SCOPE);
+        if (role === 'main') assertCurrentPreset(rawSettings, settings);
         providerConfig = resolveActiveProviderConfig(settings, {
+            role,
             timeoutMs: normalizeScenePlannerTimeout(timeout),
         });
         providerConfig = {
@@ -109,7 +113,7 @@ function resolveDrawProviderConfig(rawSettings, timeout) {
     } catch (error) {
         if (error instanceof ScenePlannerError) throw error;
         throw new ScenePlannerError(
-            `共享 Agent 当前主预设无法解析：${error?.message || '未知错误'}`,
+            error instanceof Error ? error.message : String(error),
             'AGENT_PRESET_INVALID',
             null,
             { cause: error },

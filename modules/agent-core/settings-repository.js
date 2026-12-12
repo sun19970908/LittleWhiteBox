@@ -1,10 +1,11 @@
 import { normalizeWebSettings } from './web/settings.js';
 import { PROVIDER_OPTIONS } from './provider-resolution.js';
+import { AGENT_API_ROLES, agentApiRole } from './api-roles.js';
+import { applyPresetLibraryEdit } from './preset-library.js';
 import { migrateAssistantPermission, upgradeAgentSettings } from './settings-migration.js';
 import {
     AGENT_SETTINGS_CONFIG_VERSION,
     normalizeAgentSettings,
-    normalizePresetName,
 } from './config.js';
 
 export const SHARED_AGENT_SETTINGS_KEY = 'settings';
@@ -59,30 +60,27 @@ export function mergeSharedAgentSettings(current = {}, patch = {}, options = {})
         if (!valid) throw new Error('该选项已不在当前预设中，请重新选择。');
         return { ...normalizedCurrent, presets: { ...normalizedCurrent.presets, [presetName]: { ...preset, [field]: value } }, updatedAt };
     }
-    const presets = patch.presets && typeof patch.presets === 'object' ? patch.presets : normalizedCurrent.presets;
-    return normalizeAgentSettings({
-        ...normalizedCurrent,
-        logisticsConfig: patch.logisticsConfig ?? normalizedCurrent.logisticsConfig,
+    const currentLibrary = patch.presetLibraryEdit
+        ? applyPresetLibraryEdit(normalizedCurrent, patch.presetLibraryEdit) : normalizedCurrent;
+    const next = normalizeAgentSettings({
+        ...currentLibrary,
+        logisticsPresetName: patch.logisticsPresetName ?? currentLibrary.logisticsPresetName,
         compactionApi: patch.compactionApi ?? normalizedCurrent.compactionApi,
+        executionApis: patch.executionApi
+            ? { ...normalizedCurrent.executionApis, [patch.executionApi.scope]: agentApiRole(patch.executionApi.role) }
+            : normalizedCurrent.executionApis,
         workspaceFileName: patch.workspaceFileName ?? normalizedCurrent.workspaceFileName,
         ...normalizeWebSettings(patch, normalizedCurrent),
-        currentPresetName: normalizePresetName(patch.currentPresetName || normalizedCurrent.currentPresetName),
-        delegatePresetName: normalizePresetName(
-            patch.delegatePresetName
-            || normalizedCurrent.delegatePresetName
-            || patch.currentPresetName
-            || normalizedCurrent.currentPresetName,
-        ),
-        delegateConfig: patch.delegateConfig && typeof patch.delegateConfig === 'object'
-            ? patch.delegateConfig
-            : normalizedCurrent.delegateConfig,
-        delegateConfigured: typeof patch.delegateConfigured === 'boolean'
-            ? patch.delegateConfigured
-            : normalizedCurrent.delegateConfigured,
-        presets,
+        currentPresetName: patch.currentPresetName ?? currentLibrary.currentPresetName,
+        delegatePresetName: patch.delegatePresetName ?? currentLibrary.delegatePresetName,
+        presets: patch.presets ?? currentLibrary.presets,
         updatedAt,
         configVersion: AGENT_SETTINGS_CONFIG_VERSION,
     }, normalizeOptions);
+    for (const { presetKey } of AGENT_API_ROLES) {
+        if (next[presetKey] && !Object.hasOwn(next.presets, next[presetKey])) throw new Error('所选预设已不存在，请重新选择。');
+    }
+    return next;
 }
 
 export async function loadSharedAgentSettings(options = {}) {
