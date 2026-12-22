@@ -103,6 +103,7 @@ async function seedCache() {
     await mod.stateStore.saveStateVectors(fixture.chatId, [...source.states.values()].map(row => ({ atomId: row.id, floor: row.floor, vector: [1, 0], rVector: [0, 1], sourceHash: row.sourceHash, relationHash: row.relationHash })), fixture.fingerprint);
     await mod.store.saveEventVectors(fixture.chatId, [...source.events.values()].map(row => ({ eventId: row.id, vector: [0.5, 0.5], sourceHash: row.sourceHash })), fixture.fingerprint);
     await mod.store.updateMeta(fixture.chatId, { fingerprint: fixture.fingerprint, lastChunkFloor: host.context.chat.length - 1 });
+    await db.lexicalIndex.put({ chatId: fixture.chatId, version: 1, snapshot: 'seeded' });
 }
 async function cacheSnapshot() { return Promise.all(db.tables.map(table => table.toArray())); }
 function automaticReceipts() { return host.logs.flat().filter(value => value?.action === 'automatic'); }

@@ -311,7 +311,7 @@ function harness(t, { taskStorage, initialSettings = {}, accountState = {}, date
         getFetch: () => box.fetch,
         savedCharacter: avatar => savedCharacters.get(avatar),
         expireSave() {
-            for (const [id, timer] of [...timers]) if (timer.delay === 5000) { timers.delete(id); timer.fn(...timer.args); }
+            for (const [id, timer] of [...timers]) if (timer.delay >= 5000) { timers.delete(id); timer.fn(...timer.args); }
         },
         popup: () => editorPopup,
         async ready() {

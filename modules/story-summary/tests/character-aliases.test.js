@@ -222,7 +222,7 @@ test('alias table formats canonical groups for prompt context', () => {
         ],
     });
 
-    assert.equal(text, '- 李玄清：道长、某某先生');
+    assert.equal(text, '- 李玄清：道长（#37）、某某先生（#42）');
 });
 
 test('USER identity normalization ignores internal whitespace and invisible characters', () => {
