@@ -37,9 +37,81 @@ const bundle = await build({
         });
         builder.onLoad({ filter: /.*/, namespace: 'host' }, ({ path }) => ({ contents: stubs[path] }));
         builder.onLoad({ filter: /[\\/]novel-draw\.js$/ }, async ({ path }) => ({
-            contents: `${await readFile(path, 'utf8')}\ngenerateNovelImage = (...args) => globalThis.__quickTestHandler.generate(...args); export { handleFrameMessage, pushTestHistory }; export {loadSharedDrawSettings, getSharedDrawSettings, mergeNovelDrawProviderSettingsIntoStorageRoot} from '../../shared/draw-settings.js';`,
+            contents: `${await readFile(path, 'utf8')}\ngenerateNovelImage = (...args) => globalThis.__quickTestHandler.generate(...args); export { handleFrameMessage, pushTestHistory, saveCharacterReference, executePreparedNovelRequest }; export {loadSharedDrawSettings, getSharedDrawSettings, mergeNovelDrawProviderSettingsIntoStorageRoot, updateSharedDrawSettingsPersistent} from '../../shared/draw-settings.js';`,
         }));
     } }],
+});
+
+// Acceptance: the actual direct POST must carry the V5 PNG, not the saved
+// V4.5 bytes. A failed canvas export must never start a paid request.
+test('direct V5 sends the resized PNG part and stops on canvas failure', async t => {
+    const { document, window } = parseHTML('<html><body></body></html>');
+    Object.assign(globalThis, { document, window });
+    const { encodePortraitPng, decodePortrait } = await import('../../../server/providers/image-decoder.mjs');
+    const png = (width, height) => encodePortraitPng({ width, height, data: new Uint8ClampedArray(width * height * 4) });
+    const bitmap = globalThis.createImageBitmap;
+    t.after(() => { globalThis.createImageBitmap = bitmap; });
+    globalThis.createImageBitmap = async blob => ({
+        ...await decodePortrait(Buffer.from(await blob.arrayBuffer())), close() {},
+    });
+    const createElement = document.createElement.bind(document);
+    let failed = false;
+    t.mock.method(document, 'createElement', tag => tag === 'canvas' ? {
+        getContext: () => ({ fillRect() {}, drawImage() {} }),
+        async toBlob(done) {
+            done(failed ? null : new Blob([await png(this.width, this.height)], { type: 'image/png' }));
+        },
+    } : createElement(tag));
+    const posted = [];
+    let saved;
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        if (url.startsWith('/user/files/')) return new Response(saved);
+        posted.push(options.body);
+        return new Response('fixture', { status: 400 });
+    });
+    // eslint-disable-next-line no-unsanitized/method -- Only the local handler bundle and offline stubs are loaded.
+    const api = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text + '\n//# sourceURL=direct-reference-fixture.mjs').toString('base64'));
+    const send = () => api.executePreparedNovelRequest({
+        isV5: true, apiUrl: 'https://example.invalid', payload: { model: 'nai-diffusion-5-full', parameters: {} },
+        characterReferenceFile: 'lwb-novel-character-ref-0b2cde11-542d-474d-8bea-962ac6745011.png',
+    }, { sendMode: 'frontend', apiKey: 'test', timeout: 10000 });
+    for (const [w, h, width, height] of [[1024, 1536, 832, 1216], [1536, 1024, 1216, 832], [1472, 1472, 1024, 1024]]) {
+        saved = await png(w, h);
+        await assert.rejects(send(), { status: 400 });
+        const form = posted.shift();
+        const { parameters } = JSON.parse(await form.get('request').text());
+        const part = form.get(parameters.director_reference_images_cached[0].data);
+        const image = await decodePortrait(Buffer.from(await part.arrayBuffer()));
+        assert.deepEqual([image.width, image.height], [width, height]);
+    }
+    failed = true;
+    await assert.rejects(send(), { imageRequestOutcome: 'not-submitted' });
+    assert.equal(posted.length, 0);
+});
+
+// Acceptance: late checks must not overwrite the current host verdict or reach a reopened panel
+// (protocol mismatch: a compatible installation could be reported as missing).
+test('only the latest backend check for the still-open NovelAI panel is delivered', async t => {
+    const { document, window } = parseHTML('<html><body><iframe id="xiaobaix-novel-draw-iframe"></iframe></body></html>');
+    Object.assign(globalThis, { document, window });
+    host.messages = [];
+    const checks = [];
+    t.mock.method(globalThis, 'fetch', () => new Promise(resolve => checks.push(resolve)));
+    // eslint-disable-next-line no-unsanitized/method -- Only the local handler bundle and offline stubs are loaded.
+    const api = await import('data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].text + '\n//# sourceURL=backend-check-fixture.mjs').toString('base64'));
+    const check = () => api.handleFrameMessage({ data: { type: 'CHECK_BACKEND_PLUGIN' } });
+    const first = check();
+    const latest = check();
+    checks[1](Response.json({ ok: true, runtimeHostAbi: 1, version: '3.1.0' }));
+    await latest;
+    checks[0](new Response(null, { status: 404 }));
+    await first;
+    const closing = check();
+    const frame = document.getElementById('xiaobaix-novel-draw-iframe');
+    frame.replaceWith(frame.cloneNode());
+    checks[2](new Response(null, { status: 403 }));
+    await closing;
+    assert.deepEqual(host.messages.filter(item => item.type === 'BACKEND_PLUGIN_STATUS').map(item => item.reason), [null]);
 });
 
 test('handler restores an unsaved result after iframe close and retries storage without generating', async () => {
@@ -242,9 +314,60 @@ test('character photo save ignores cleanup-storage failure and retains the old b
     assert.equal(root.settings.characterTags[0].novelReferenceFile, uploads[0]);
     assert.equal(cleared.some(key => key.endsWith(uploads[1])), false, 'failed binding still needs orphan cleanup');
     failSave = false;
+    const toggle = (provider, enabled, expectedFile = uploads[0]) => api.handleFrameMessage({ data: {
+        type: 'SAVE_CHARACTER_REFERENCE', characterId: 'alice', requestId: 'toggle', expectedFile, toggle: { provider, enabled },
+    } });
+    await toggle('novelai', false);
+    assert.equal(root.settings.characterTags[0].novelReferenceFile, undefined);
+    assert.deepEqual(root.settings.characterTags[0].characterReference, { file: uploads[0], providers: [] });
+    await toggle('openai', true);
+    await toggle('gemini', true);
+    await send(bytes);
+    await toggle('novelai', true);
+    assert.equal(host.messages.at(-1).state, 'success', 'the latest save applies to the current photo even when the editor had an older photo');
+    assert.equal(root.settings.characterTags[0].novelReferenceFile, uploads[2]);
+    assert.deepEqual(root.settings.characterTags[0].characterReference, { file: uploads[2], providers: ['openai', 'gemini', 'novelai'] });
     await send(null);
     assert.equal(host.messages.at(-1).state, 'success');
+    assert.equal(root.settings.characterTags[0].characterReference, undefined);
     assert.equal(root.settings.characterTags[0].novelReferenceFile, undefined);
     assert.equal(api.getSharedDrawSettings().characterTags[0].novelReferenceFile, undefined);
+    const edit = async change => {
+        await api.handleFrameMessage({ data: { type: 'SAVE_CHARACTER_REFERENCE', characterId: 'alice', requestId: 'edit', ...change } });
+        assert.equal(host.messages.at(-1).state, 'success');
+        return root.settings.characterTags[0];
+    };
+    const beforeBatch = writes;
+    await edit({ operation: 'add', images: [bytes, bytes] });
+    assert.equal(writes, beforeBatch + 1);
+    const [main, side] = uploads.slice(-2);
+    await toggle('gemini', true, main);
+    assert.deepEqual(root.settings.characterTags[0].characterReference, { file: main, extraFiles: [side], providers: ['gemini', 'novelai'] });
+    const promoted = await edit({ operation: 'promote', targetFile: side, expectedFile: main });
+    assert.equal(promoted.novelReferenceFile, side);
+    assert.deepEqual(promoted.characterReference.extraFiles, [main]);
+    const replaced = await edit({ bytes, targetFile: main, expectedFile: side });
+    assert.equal(replaced.novelReferenceFile, side);
+    assert.deepEqual(replaced.characterReference.extraFiles, [uploads.at(-1)]);
+    const removed = await edit({ bytes: null, targetFile: side, expectedFile: side });
+    assert.equal(removed.novelReferenceFile, uploads.at(-1));
+    assert.deepEqual(removed.characterReference, { file: uploads.at(-1), providers: ['gemini', 'novelai'] });
+    await toggle('novelai', false, removed.novelReferenceFile);
+    const added = await edit({ operation: 'add', images: [bytes] });
+    assert.equal(added.novelReferenceFile, undefined);
+    const last = await edit({ bytes: null, targetFile: uploads.at(-1) });
+    assert.equal(last.novelReferenceFile, undefined);
+    assert.deepEqual(last.characterReference, { file: removed.novelReferenceFile, providers: ['gemini'] });
+    await send(null);
+    for (const provider of ['openai', 'gemini']) {
+        const stale = structuredClone(root.settings.characterTags);
+        const change = { characterId: 'alice', bytes, expectedFile: null };
+        const saved = await api.saveCharacterReference(provider, change, 'fixture-user', () => ({}));
+        assert.deepEqual(saved, { file: uploads.at(-1), providers: [provider] });
+        await api.updateSharedDrawSettingsPersistent(settings => { settings.characterTags = stale; });
+        assert.deepEqual(root.settings.characterTags[0].characterReference, saved);
+        assert.equal(root.settings.characterTags[0].novelReferenceFile, undefined);
+        await send(null);
+    }
     assert.equal(reads, 1);
 });

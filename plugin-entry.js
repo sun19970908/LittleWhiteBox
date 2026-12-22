@@ -82,7 +82,8 @@ import { initAssistant, cleanupAssistant, syncAssistantWorkspaceDirectory } from
 import { watchCardLifecycle } from "./modules/card-workspace/lifecycle.js";
 import { rootFor as cardWorkspaceRoot } from "./modules/card-workspace/paths.js";
 import { createPublicAgentApi } from './modules/agent-core/public-api.js';
-import { loadSharedAgentSettings } from './modules/agent-core/settings-repository.js';
+import { loadSharedAgentSettings, onSharedAgentSettingsSaved } from './modules/agent-core/settings-repository.js';
+import { registerLegacySelections } from './modules/agent-core/settings-migration.js';
 import { setHostRequestHeadersProvider } from './shared/host-request-headers.js';
 import { docsUrl } from './shared/docs-url.js';
 import { initEbook, cleanupEbook } from "./modules/ebook/ebook.js";
@@ -427,6 +428,7 @@ function installDrawFacade() {
         const providerConfig = cloneDrawGenerationValue(providerSnapshot.fingerprint || null);
         const generationConfig = providerSnapshot.execution || null;
         return {
+            dispose: providerSnapshot.dispose,
             fingerprint: {
                 version: 1,
                 provider,
@@ -434,12 +436,15 @@ function installDrawFacade() {
                 providerConfig,
             },
             async execute({ signal, onQueueStateChange, onPromptData } = {}) {
-                if (Object.hasOwn(multimodalProviders, provider) && providerFacade?.isEnabled()) {
-                    return providerFacade.generateImage({ prompt: promptData.tags, positivePrefix: promptData.positivePrefix,
-                        negativePrompt: promptData.negativePrompt, characterPrompts: promptData.characterPrompts,
-                        params: promptData.params, referenceImages: promptData.referenceImages, overrideSize: promptData.overrideSize,
-                        generationConfig, sceneConfig: providerSnapshot.sceneConfig, presentCharacters: providerSnapshot.presentCharacters,
-                        signal, onQueueStateChange, onPromptData });
+                if (Object.hasOwn(multimodalProviders, provider)) {
+                    try {
+                        if (!providerFacade?.isEnabled()) throw new Error('未启用画图后端');
+                        return await providerFacade.generateImage({ prompt: promptData.tags, positivePrefix: promptData.positivePrefix,
+                            negativePrompt: promptData.negativePrompt, characterPrompts: promptData.characterPrompts,
+                            params: promptData.params, referenceImages: promptData.referenceImages, overrideSize: promptData.overrideSize,
+                            generationConfig, sceneConfig: providerSnapshot.sceneConfig, presentCharacters: providerSnapshot.presentCharacters,
+                            signal, onQueueStateChange, onPromptData });
+                    } finally { providerSnapshot.dispose?.(); }
                 }
                 onPromptData?.(promptData);
                 if (provider === 'novelai') {
@@ -605,6 +610,22 @@ function cleanupDeprecatedData() {
 
 let isXiaobaixEnabled = settings.enabled;
 setHostRequestHeadersProvider(() => window.SillyTavern.getContext().getRequestHeaders());
+registerLegacySelections(() => ({
+    variables2: settings.variableUpdater?.source,
+    variables3: settings.state3Updater?.source,
+}));
+// The old per-updater choices are needed until the shared catalogue is durably saved.
+const releaseLegacySelections = onSharedAgentSettingsSaved(() => {
+    releaseLegacySelections();
+    let changed = false;
+    for (const updater of [settings.variableUpdater, settings.state3Updater]) {
+        if (updater && Object.hasOwn(updater, 'source')) {
+            delete updater.source;
+            changed = true;
+        }
+    }
+    if (changed) saveSettingsDebounced();
+});
 const publicAgentApi = createPublicAgentApi({
     isEnabled: () => isXiaobaixEnabled,
     loadSettings: loadSharedAgentSettings,

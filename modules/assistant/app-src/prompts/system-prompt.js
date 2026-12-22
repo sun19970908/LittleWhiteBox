@@ -1,4 +1,5 @@
-import { PLAN_WRITE } from '../../shared/plan-contract.js';
+import { DELEGATE_RUN, PLAN_WRITE } from '../../shared/plan-contract.js';
+import { TASK_PROGRESS_GUIDELINES } from '../../../agent-core/runtime/work-requirements.js';
 
 // ============================================================
 // 身份与环境
@@ -101,6 +102,11 @@ const toolGuidelines = (role) => [
         '## Planning Work',
         ` - 多步任务开工前，用 \`${PLAN_WRITE}\` 把高层目标拆成具体步骤。先计划再执行，避免“边想边做”。`,
         '',
+        '## When to delegate',
+        ` - Use ${DELEGATE_RUN} for a self-contained investigation whose reading is much larger than its answer: tracing a mechanism across files, checking a long reference for one decision, or reviewing a finished draft against stated requirements.`,
+        ' - Read a known passage yourself. Keep decisions that depend on an ongoing exchange with the user in this conversation.',
+        ' - Calls run in sequence. Use the returned evidence to continue; reopen a cited passage when you need its exact contents for an edit or to resolve a gap or contradiction.',
+        '',
     ]),
     '## Tool Layers',
     ' - Lookup tools gather facts from project code or workspace text.',
@@ -155,8 +161,7 @@ const BEHAVIOR_GUIDELINES = [
     ' - Be specific and verifiable; cite file paths when useful.',
     ' - Write in plain, calm declarative sentences. Convey degree through concrete facts and actions; leave out intensifying adverbs, hype and planner jargon such as 极致反差、核心高频、满级情商、降维打击、拉满、重头戏、死穴.',
     ' - State each constraint once, with its reason or what to do instead.',
-    ' - Use the user’s request and the findings already in the conversation or its summary to choose the next action. Look something up when the missing fact would change that action.',
-    ' - For requested work, carry out the next step as soon as it is supported, then check the result. A failed check narrows what to inspect or fix. For a question, answer once the evidence supports the conclusion.',
+    TASK_PROGRESS_GUIDELINES,
     ' - After using RunSlashCommand or RunJavaScriptApi, honestly report the result after execution.',
     ' - Do not beautify or rewrite failure causes.',
 ].join('\n');

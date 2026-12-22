@@ -2,6 +2,7 @@ import { element, button } from './ui-elements.js';
 import { MEMORY_CHAT_MESSAGES as messages } from './chat-contract.js';
 import { MEMORY_CHAT_COPY as copy, memoryChatErrorText } from './chat-copy.js';
 import { createMemoryChatTurn } from './chat-turn-view.js';
+import { formatSessionUsage } from '../../agent-core/ui/model-usage.js';
 import { observeViewport } from '../../../shared/common/viewport.js';
 import { createMaintenanceRangeView } from './range-view.js';
 
@@ -50,7 +51,8 @@ export function createMemoryChatDialog({ send, root = document.body }) {
         contextRows.append(element('dt', '', label), value);
         return [key, value];
     }));
-    context.append(element('strong', '', copy.context), contextTotal, contextRows, contextHint);
+    const modelUsage = element('p', 'memory-chat-model-usage');
+    context.append(element('strong', '', copy.context), contextTotal, contextRows, modelUsage, contextHint);
     const boundary = element('div', 'memory-chat-boundary');
     const boundaryTitle = element('span');
     const rangeView = createMaintenanceRangeView();
@@ -85,6 +87,18 @@ export function createMemoryChatDialog({ send, root = document.body }) {
     }, 'memory-chat-latest');
     latest.hidden = true;
     const composer = element('form', 'memory-chat-composer');
+    const shortcuts = element('div', 'memory-chat-shortcuts');
+    shortcuts.setAttribute('role', 'group');
+    shortcuts.setAttribute('aria-label', copy.shortcutLabel);
+    shortcuts.append(element('span', '', copy.shortcutLabel));
+    for (const { id, label, hint, question } of copy.shortcuts) {
+        const shortcut = button(label, () => {
+            if (!shortcuts.hidden && !input.value && !composing) sendQuestion(question, id);
+        }, 'memory-chat-shortcut');
+        shortcut.title = hint;
+        shortcut.setAttribute('aria-label', `${label}颗粒度，${hint}`);
+        shortcuts.append(shortcut);
+    }
     const regenerate = iconButton('↻', copy.regenerate, () => act('regenerate'), 'regenerate');
     regenerate.replaceChildren(lineIcon('M4 10a8 8 0 1 1 1 8M4 4v6h6'));
     regenerate.title = copy.regenerateHint;
@@ -97,7 +111,7 @@ export function createMemoryChatDialog({ send, root = document.body }) {
         if (manualBusy()) act('stop');
         else sendQuestion();
     }, 'send');
-    composer.append(regenerate, input, submit);
+    composer.append(shortcuts, regenerate, input, submit);
     const confirmation = element('section', 'memory-chat-confirmation');
     confirmation.hidden = true;
     confirmation.setAttribute('role', 'alertdialog');
@@ -167,23 +181,24 @@ export function createMemoryChatDialog({ send, root = document.body }) {
         viewport.scrollTop = scrollTop;
         layout.style.setProperty('--memory-chat-composer-height', `${composer.getBoundingClientRect().height}px`);
     }
-    function sendQuestion() {
-        if (!identity || manualBusy() || !input.value.trim() || pendingSend) return;
-        const text = input.value.trim();
+    function sendQuestion(question = input.value, shortcut) {
+        const text = question.trim();
+        if (!identity || manualBusy() || !text || pendingSend) return;
         cancelDraftTimer();
         pendingSend = { text, count: totalTurns() };
         ownsDraft = true;
         input.value = '';
-        fitInput();
-        act('send', { text });
+        followLatest = true;
         updateControls();
+        fitInput();
+        act('send', { text, ...(shortcut ? { shortcut } : {}) });
     }
     input.addEventListener('input', () => {
         ownsDraft = true;
+        updateControls();
         fitInput();
         cancelDraftTimer();
         draftTimer = setTimeout(flushDraft, 120);
-        updateControls();
     });
     input.addEventListener('compositionstart', () => { composing = true; });
     input.addEventListener('compositionend', () => { composing = false; });
@@ -241,6 +256,7 @@ export function createMemoryChatDialog({ send, root = document.body }) {
     const automaticRunning = () => ['running', 'saving', 'indexing'].includes(state?.automatic?.status);
     function updateControls() {
         const busy = manualBusy();
+        shortcuts.hidden = !identity || !state?.canMaintain || busy || !!pendingSend || !!input.value;
         submit.replaceChildren(lineIcon(busy ? 'M8 8h8v8H8Z' : 'M12 19V5m-6 6 6-6 6 6'));
         submit.setAttribute('aria-label', busy ? copy.stop : copy.send);
         submit.title = busy ? copy.stop : copy.send;
@@ -323,6 +339,7 @@ export function createMemoryChatDialog({ send, root = document.body }) {
         const total = ready ? copy.contextTotal(formatTokens(used), formatTokens(limit), usage.source !== 'tokenizer') : pending;
         contextButton.setAttribute('aria-label', `${copy.context}：${total}`);
         contextTotal.textContent = total;
+        modelUsage.textContent = formatSessionUsage(state?.modelUsage);
         for (const [key, value] of contextValues) {
             const text = ready && Number.isFinite(usage.sections?.[key]) ? formatTokens(usage.sections[key]) : '—';
             if (value.textContent !== text) value.textContent = text;

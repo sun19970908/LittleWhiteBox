@@ -697,6 +697,7 @@ export class GoogleAdapter {
         const shouldUseStreaming = typeof task.onStreamProgress === 'function';
         let finishReason;
         const historyLengthBeforeSend = getChatHistory(chat).length;
+        task.onModelDispatch?.();
         // Google SDK 的 sendMessage/sendMessageStream 一旦传 per-request config，
         // 就不会继承 chats.create() 时的 session config。
         // 这里不能只为了 abortSignal 再拼一个 config，否则会把
@@ -707,8 +708,10 @@ export class GoogleAdapter {
             const thoughtMap = new Map();
             let streamedText = '';
             let lastChunk = null;
+            let usageMetadata;
             for await (const chunk of stream) {
                 lastChunk = chunk;
+                if (chunk.usageMetadata) usageMetadata = chunk.usageMetadata;
                 if (chunk?.candidates?.[0]?.finishReason) { finishReason = chunk.candidates[0].finishReason; }
                 const chunkContent = chunk?.candidates?.[0]?.content;
                 if (chunkContent?.parts?.length && !streamFunctionCalls.finish) {
@@ -740,6 +743,7 @@ export class GoogleAdapter {
 
             response = {
                 ...(lastChunk || {}),
+                usageMetadata,
                 functionCalls: finalFunctionCalls,
             };
             const assembled = streamFunctionCalls.finish?.();
@@ -761,6 +765,7 @@ export class GoogleAdapter {
             text = extractVisibleText(response);
         }
 
+        task.onModelUsage?.(response?.usageMetadata);
         const normalizedToolCalls = shouldUseStreaming
             ? finalFunctionCalls
             : extractFunctionCalls(response, internalIdPrefix);

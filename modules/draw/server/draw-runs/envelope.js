@@ -4,8 +4,8 @@ const { MAX_TIMEOUT_MS } = require('../providers/upstream.js');
 const vertexContract = require('../../../agent-core/vertex-contract.cjs');
 const { NATIVE_SIMPLE, TOOL_MODE_OPTIONS, isToolModeProvider } = require('../../../agent-core/tool-mode-contract.cjs');
 const { normalizeImageApiContext } = require('../providers/image-api.js');
-const { validateReferenceImages } = require('../../shared/reference-image-contract.cjs');
-const { readOpenAiImageApi } = require('../../shared/multimodal-image-protocol.cjs');
+const { validateReferenceImages, validateStyleFiles, isCharacterReferenceSet } = require('../../shared/reference-image-contract.cjs');
+const { readGeminiAuth, readOpenAiImageApi } = require('../../shared/multimodal-image-protocol.cjs');
 
 const { MAX_ENVELOPE_BYTES } = require('../../../../server-plugin/littlewhitebox-server/runtime-contract.js');
 const MAX_IMAGE_ITEMS = 20;
@@ -257,6 +257,7 @@ function validateAgent(value) {
         'currentPresetName', 'provider', 'baseUrl', 'model', 'apiKey',
         'temperature', 'sendTemperature', 'maxTokens', 'timeoutMs',
         'toolMode', 'reasoning', 'sampling',
+        ...(channel === 'openai-responses' ? ['responsesInstructionRole'] : []),
         ...(channel === 'google-vertex' ? ['vertex'] : []),
     ];
     const config = assertExactKeys(agent.providerConfig, allowedConfigFields, 'agent.providerConfig', [
@@ -267,6 +268,10 @@ function validateAgent(value) {
         requireString(config.currentPresetName, 'agent.providerConfig.currentPresetName', { allowEmpty: true });
     }
     requireString(config.model, 'agent.providerConfig.model');
+    if (Object.hasOwn(config, 'responsesInstructionRole')
+        && !['auto', 'system', 'developer'].includes(config.responsesInstructionRole)) {
+        throw invalid('agent.providerConfig.responsesInstructionRole is invalid');
+    }
     if (channel === 'google-vertex') {
         const vertex = assertExactKeys(config.vertex, Object.keys(vertexContract.defaults), 'agent.providerConfig.vertex');
         for (const [key, value] of Object.entries(vertex)) {
@@ -338,7 +343,7 @@ function validateGenerationRecipe(provider, value, imageCount) {
         recipe = assertExactKeys(value, [
             'apiBaseUrl', 'apiKey', 'insecureTLS', 'timeout', 'requestDelay', 'overrideSize',
             'baseHref', 'resolveForBackend', 'params', 'positivePrefix', 'negativePrefix',
-            'knownCharacters', 'autoLearnEnabled', 'autoLearnMode', 'seeds', 'vibeReferences', 'presetId', 'preferCharacterReference', 'easterEggOverride',
+            'knownCharacters', 'autoLearnEnabled', 'autoLearnMode', 'generationAvatars', 'seeds', 'vibeReferences', 'presetId', 'preferCharacterReference', 'easterEggOverride',
         ], path, [
             'apiBaseUrl', 'apiKey', 'insecureTLS', 'timeout', 'requestDelay', 'overrideSize',
             'resolveForBackend', 'params', 'positivePrefix', 'negativePrefix', 'knownCharacters',
@@ -363,6 +368,10 @@ function validateGenerationRecipe(provider, value, imageCount) {
         if (min > max) throw invalid(`${path}.requestDelay.min must not exceed max`);
         assertPlainObject(recipe.params, `${path}.params`);
         requireBoolean(recipe.autoLearnEnabled, `${path}.autoLearnEnabled`);
+        if (recipe.generationAvatars !== undefined && (!Array.isArray(recipe.generationAvatars)
+            || recipe.generationAvatars.some(avatar => typeof avatar !== 'string' || !avatar))) {
+            throw invalid(`${path}.generationAvatars must contain avatar names`);
+        }
         if (!['new_only', 'auto_update'].includes(recipe.autoLearnMode)) {
             throw invalid(`${path}.autoLearnMode must be new_only or auto_update`);
         }
@@ -389,15 +398,34 @@ function validateGenerationRecipe(provider, value, imageCount) {
         requireString(recipe.negativePromptOverride, `${path}.negativePromptOverride`, { allowEmpty: true });
     } else if (NATURAL_IMAGE_PROVIDERS.has(provider)) {
         const fields = ['apiBaseUrl', 'apiKey', 'timeout', 'delayMs', 'params', 'referenceImages', 'positivePrefix'];
-        recipe = assertExactKeys(value, provider === 'openai' ? [...fields, 'imageApi', 'responsesModel'] : fields, path, fields);
+        const allowed = [...fields, 'characterReferences', 'characterReferenceGuide', 'styleReferenceFiles', 'styleReferenceGuide'];
+        if (provider === 'openai') allowed.push('imageApi', 'responsesModel');
+        else allowed.push('authMode');
+        recipe = assertExactKeys(value, allowed, path, fields);
+        if (recipe.characterReferences !== undefined) {
+            if (!Array.isArray(recipe.characterReferences) || recipe.characterReferences.length > 500) {
+                throw invalid(`${path}.characterReferences is invalid`);
+            }
+            const ids = new Set();
+            for (const entry of recipe.characterReferences) {
+                assertExactKeys(entry, ['id', 'file', 'extraFiles'], `${path}.characterReferences`, ['id', 'file']);
+                requireString(entry.id, `${path}.characterReferences.id`);
+                if (ids.has(entry.id) || !isCharacterReferenceSet(entry)) throw invalid(`${path}.characterReferences is invalid`);
+                ids.add(entry.id);
+            }
+        }
+        if (recipe.styleReferenceGuide !== undefined) requireString(recipe.styleReferenceGuide, `${path}.styleReferenceGuide`, { allowEmpty: true });
+        if (recipe.characterReferenceGuide !== undefined) requireString(recipe.characterReferenceGuide, `${path}.characterReferenceGuide`, { allowEmpty: true });
         requireString(recipe.positivePrefix, `${path}.positivePrefix`, { allowEmpty: true });
         requirePositiveNumber(recipe.timeout, `${path}.timeout`);
         requireImageDelay(recipe.delayMs, `${path}.delayMs`);
         assertPlainObject(recipe.params, `${path}.params`);
         try {
             normalizeImageApiContext({ url: recipe.apiBaseUrl, key: recipe.apiKey }, { urlField: `${path}.apiBaseUrl`, keyField: `${path}.apiKey` });
+            validateStyleFiles(recipe.styleReferenceFiles);
             validateReferenceImages(recipe.referenceImages, `${path}.referenceImages`);
             if (provider === 'openai') readOpenAiImageApi(recipe);
+            else readGeminiAuth(recipe);
         } catch (error) {
             throw invalid(error.message);
         }

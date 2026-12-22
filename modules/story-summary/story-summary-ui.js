@@ -520,6 +520,11 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
             toggle.checked = chatEnabled;
             toggle.disabled = !hasChat || changing;
         }
+        const opening = $('opening-floors');
+        opening.disabled = !hasChat || changing || localGenerating;
+        if (opening.disabled || document.activeElement !== opening) {
+            opening.value = currentChatSummaryState.openingFloors ?? 0;
+        }
 
         const generateButton = $('btn-generate');
         if (generateButton) {
@@ -531,10 +536,15 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
 
         syncVectorBoundaryControl($('vector-enabled').checked, $('hide-summarized').checked);
         const busy = isBusyLike();
-        $('workspace-rollback').disabled = busy || !cleanActionState.canRollback;
-        $('workspace-rollback').title = busy ? WORKSPACE_COPY.busy : cleanActionState.canRollback ? '' : WORKSPACE_COPY.noRollback;
+        $('workspace-clean').disabled = busy;
+        $('workspace-clean').title = busy ? WORKSPACE_COPY.busy : '';
+        const { canRollback, rollbackWillResetBoundary, summarizedUpTo, rollbackTargetSummarizedUpTo } = cleanActionState;
+        $('workspace-rollback').disabled = busy || !canRollback;
+        $('rollback-description').textContent = busy ? WORKSPACE_COPY.busy : !canRollback ? WORKSPACE_COPY.noRollback
+            : rollbackWillResetBoundary ? WORKSPACE_COPY.rollbackFirst
+                : WORKSPACE_COPY.rollbackTo(summarizedUpTo, rollbackTargetSummarizedUpTo);
         $('workspace-clear').disabled = busy;
-        $('workspace-clear').title = busy ? WORKSPACE_COPY.busy : '';
+        $('clear-description').textContent = busy ? WORKSPACE_COPY.busy : WORKSPACE_COPY.clearDetail;
     }
 
     function renderSummaryStatus(data) {
@@ -552,6 +562,24 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
     }
 
     function bindSummaryActions() {
+        $('rollback-title').textContent = WORKSPACE_COPY.rollbackTitle;
+        $('clear-title').textContent = WORKSPACE_COPY.clearTitle;
+        const cleanButton = $('workspace-clean');
+        cleanButton.textContent = WORKSPACE_COPY.rollback;
+        cleanButton.onclick = async () => {
+            const { chatIdentity } = currentChatSummaryState;
+            const action = await showActionDialog(WORKSPACE_COPY.rollback, WORKSPACE_COPY.cleanPrompt, { choose: true });
+            if (!action || chatIdentity !== currentChatSummaryState.chatIdentity || isBusyLike()) return;
+            const rollback = action === 'rollback';
+            const confirmed = await showConfirm(
+                rollback ? WORKSPACE_COPY.rollbackTitle : WORKSPACE_COPY.clearTitle,
+                WORKSPACE_COPY.confirmClean($(`${action}-description`).textContent),
+                rollback ? WORKSPACE_COPY.rollback : WORKSPACE_COPY.clear,
+            );
+            if (confirmed && chatIdentity === currentChatSummaryState.chatIdentity && !isBusyLike()) {
+                postMsg(rollback ? 'REQUEST_ROLLBACK_ONCE' : 'REQUEST_CLEAR');
+            }
+        };
         $('btn-dismiss-summary').textContent = SUMMARY_FEEDBACK_COPY.summaryControls.dismiss;
         $('btn-dismiss-summary').onclick = () => postMsg('DISMISS_SUMMARY_STATUS', { statusId: summaryStatusId });
         $('btn-generate').onclick = () => {
@@ -1018,6 +1046,7 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
     }
 
     function updateAnchorProgress(current, total, message) {
+        const wasGenerating = anchorGenerating;
         const progress = $('anchor-progress');
         const btnGen = $('btn-anchor-generate');
         const btnClear = $('btn-anchor-clear');
@@ -1042,7 +1071,7 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
             progress.querySelector('.progress-inner').style.width = percent + '%';
             progress.querySelector('.progress-text').textContent = message || `${current}/${total}`;
         }
-        syncMemoryActionButtons();
+        if (wasGenerating !== anchorGenerating) syncMemoryActionButtons();
     }
 
     function syncMemoryActionButtons() {
@@ -1050,9 +1079,11 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
         for (const id of ['btn-anchor-generate', 'btn-anchor-clear', 'btn-repair-vectors', 'btn-gen-vectors', 'btn-clear-vectors']) {
             $(id).disabled = busy;
         }
+        syncCurrentChatSummaryControls();
     }
 
     function updateVectorProgress({ current, total, phase, message }) {
+        const wasGenerating = vectorGenerating;
         const progress = $('vector-gen-progress');
         vectorGenerating = current >= 0;
         progress.classList.toggle('hidden', !vectorGenerating);
@@ -1068,7 +1099,7 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
             progress.querySelector('.progress-inner').style.width = (total > 0 ? Math.round(current / total * 100) : 0) + '%';
             progress.querySelector('.progress-text').textContent = message || `${phase || ''}: ${current}/${total}`;
         }
-        syncMemoryActionButtons();
+        if (wasGenerating !== vectorGenerating) syncMemoryActionButtons();
     }
 
     function initAnchorUI() {
@@ -1268,13 +1299,12 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
         $('assistant-page-title').textContent = childPage ? $(targetId).dataset.title : targetId === 'tab-agent-api' ? WORKSPACE_COPY.agentApi : assistant ? MEMORY_COPY.tab : tab.textContent;
         $('settings-close').setAttribute('aria-label', childPage || targetId === 'tab-agent-api' ? WORKSPACE_COPY.backParent : WORKSPACE_COPY.back);
         $$('.settings-tab').forEach(item => { item.hidden = !!childPage || assistant || item.dataset.family !== tab.dataset.family; });
-        $('settings-save').parentElement.hidden = ['tab-agent-api', 'tab-models', 'tab-appearance', 'tab-transfer', 'tab-backups', 'tab-clear', 'tab-guide'].includes(targetId);
+        $('settings-save').parentElement.hidden = ['tab-agent-api', 'tab-models', 'tab-appearance', 'tab-transfer', 'tab-backups', 'tab-guide'].includes(targetId);
         $('settings-cancel').hidden = targetId === 'tab-agent';
         $('settings-chat').hidden = targetId !== 'tab-agent';
         if (targetId === 'tab-vector') postMsg('REQUEST_RECALL_LOG');
         if (targetId === 'tab-agent') memoryMaintenancePage.open();
         if (targetId === 'tab-agent-api') void agentSettings.open();
-        if (targetId === 'tab-clear') syncCurrentChatSummaryControls();
         $('settings-modal').scrollTop = settingsScroll.get(targetId) || 0;
     }
 
@@ -1781,7 +1811,7 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
         $('stat-events').textContent = s.eventsCount ?? 0;
         const p = s.pendingFloors ?? 0;
         $('stat-pending').textContent = p;
-        $('pending-warning').classList.toggle('hidden', p !== -1);
+        $('pending-warning').classList.toggle('hidden', !s.rollbackWarning);
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -1834,6 +1864,10 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
      * @returns {Promise<boolean>}
      */
     function showConfirm(title, message, okText = '执行', cancelText = '取消') {
+        return showActionDialog(title, message, { okText, cancelText });
+    }
+
+    function showActionDialog(title, message, { choose = false, okText, cancelText = '取消' }) {
         return new Promise(resolve => {
             const modal = $('confirm-modal');
             const titleEl = $('confirm-title');
@@ -1846,14 +1880,15 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
 
             titleEl.textContent = title;
             msgEl.textContent = message;
-            actionList.classList.add('hidden');
-            okBtn.classList.remove('hidden');
-            okBtn.textContent = okText;
+            actionList.classList.toggle('hidden', !choose);
+            okBtn.classList.toggle('hidden', choose);
+            if (!choose) okBtn.textContent = okText;
             cancelBtn.textContent = cancelText;
 
             const close = (result) => {
                 modal.classList.remove('active');
                 postMsg('CONFIRM_CLOSED');
+                actionList.onclick = null;
                 okBtn.onclick = null;
                 cancelBtn.onclick = null;
                 if (closeBtn) closeBtn.onclick = null;
@@ -1861,7 +1896,14 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
                 resolve(result);
             };
 
-            okBtn.onclick = () => close(true);
+            if (choose) {
+                actionList.onclick = event => {
+                    const button = event.target.closest('button[data-action]');
+                    if (button && !button.disabled) close(button.dataset.action);
+                };
+            } else {
+                okBtn.onclick = () => close(true);
+            }
             cancelBtn.onclick = () => close(false);
             if (closeBtn) closeBtn.onclick = () => close(false);
             backdrop.onclick = () => close(false);
@@ -2248,9 +2290,20 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
                 agentSettings.receive(d);
                 break;
             case 'CHAT_SUMMARY_STATE':
+                if (currentChatSummaryState.chatIdentity !== d.state.chatIdentity) {
+                    $('opening-error').hidden = true;
+                    $('opening-floors').value = d.state.openingFloors ?? 0;
+                }
                 currentChatSummaryState = d.state;
                 dreamPanel.chatChanged();
                 syncCurrentChatSummaryControls();
+                break;
+
+            case 'OPENING_FLOORS_ERROR':
+                if (currentChatSummaryState.chatIdentity === d.identity) {
+                    $('opening-error').textContent = d.message;
+                    $('opening-error').hidden = false;
+                }
                 break;
 
             case 'GENERATION_STATE':
@@ -2333,11 +2386,7 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
                 dossierEditor.setChat(chatIdentity);
                 dossierView.reset();
                 if (graphEditor && (graphEditor.identity !== chatIdentity || getArchiveCharacters(summaryData).length)) closeEditor();
-                const t = d.payload?.totalFloors || 0;
-                $('stat-events').textContent = 0;
-                $('stat-summarized').textContent = 0;
-                $('stat-pending').textContent = t;
-                $('summarized-count').textContent = 0;
+                // The accompanying base data owns the counts, including the chat's opening.
                 summaryData = { chatIdentity, userName: d.payload.userName, keywords: [], events: [], characters: { main: [], relationships: [] }, arcs: [], facts: [], characterAliases: [] };
                 currentTimelineChatId = '';
                 tlUnfilteredPage = null;
@@ -2518,7 +2567,7 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
         $('settings-save').onclick = saveSettings;
         $$('[data-workspace-page]').forEach(button => { button.onclick = () => selectSettingsTab(button.dataset.workspacePage); });
         $('settings-modal').addEventListener('input', event => {
-            if (event.target.closest('.text-api, #tab-agent-api') || ['theme-select', 'current-chat-enabled'].includes(event.target.id)) return;
+            if (event.target.closest('.text-api, #tab-agent-api') || ['theme-select', 'current-chat-enabled', 'opening-floors'].includes(event.target.id)) return;
             markSettingsDirty();
         });
 
@@ -2563,6 +2612,25 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
             e.target.value = normalizeSummaryDelayFloors(e.target.value);
         };
 
+        const opening = $('opening-floors');
+        opening.oninput = () => { $('opening-error').hidden = true; };
+        opening.onkeydown = event => {
+            if (event.key === 'Enter') opening.blur();
+        };
+        opening.onchange = () => {
+            const count = opening.valueAsNumber;
+            if (!Number.isSafeInteger(count) || count < 0) {
+                opening.value = currentChatSummaryState.openingFloors ?? 0;
+                $('opening-error').textContent = SUMMARY_FEEDBACK_COPY.summaryControls.openingInvalid;
+                $('opening-error').hidden = false;
+                return;
+            }
+            if (count === currentChatSummaryState.openingFloors) return;
+            currentChatSummaryState = { ...currentChatSummaryState, openingFloors: count, changing: true };
+            syncCurrentChatSummaryControls();
+            postMsg('SET_OPENING_FLOORS', { count, identity: currentChatSummaryState.chatIdentity });
+        };
+
         // Current chat switch (saved immediately in chat metadata)
         $('current-chat-enabled').onchange = e => {
             const enabled = e.target.checked;
@@ -2572,24 +2640,6 @@ const VECTOR_API_TIMEOUT_NORMALIZERS = {
         };
 
         // Main actions
-        const clean = async action => {
-            if (isBusyLike() || (action === 'rollback' && !cleanActionState.canRollback)) return;
-            if (action === 'rollback') {
-                const currentUpTo = cleanActionState.summarizedUpTo || 0;
-                const rollbackMessage = cleanActionState.rollbackWillResetBoundary
-                    ? '确定回退首次总结吗？首次总结生成的内容会被撤销；人工修改不会被覆盖，存在冲突时将拒绝回退。聊天记录不会删除。'
-                    : `确定回退上一次总结吗？将把已总结楼层从 ${currentUpTo} 回退到 ${cleanActionState.rollbackTargetSummarizedUpTo}。聊天记录不会删除。`;
-                if (await showConfirm('回退一次', rollbackMessage, '回退', '取消')) {
-                    postMsg('REQUEST_ROLLBACK_ONCE');
-                }
-            } else if (action === 'clear') {
-                if (await showConfirm('清空全部', '确定要清空本聊天的所有总结、关键词及人物关系数据吗？聊天记录不会删除。此操作不可撤销。', '清空', '取消')) {
-                    postMsg('REQUEST_CLEAR');
-                }
-            }
-        };
-        $('workspace-rollback').onclick = () => clean('rollback');
-        $('workspace-clear').onclick = () => clean('clear');
         bindSummaryActions();
 
         // Hide summarized

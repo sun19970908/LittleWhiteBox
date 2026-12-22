@@ -67,6 +67,7 @@ loadBuildEntry('runtime/draw-settings').catch(reportBuildFailure);
                     <div class="action-status-row">
                         <div class="btn-group">
                             <button id="mm-generate" class="btn btn-primary" type="button"><i class="fa-solid fa-play" aria-hidden="true"></i> <span data-copy="generate"></span></button>
+                            <button id="mm-review-auth" class="btn" type="button" data-copy="reviewAuth" hidden></button>
                             <button id="mm-cancel" class="btn btn-danger" type="button" data-copy="cancel" hidden></button>
                         </div>
                         <div id="mm-test-status" class="status-text" role="status"></div>
@@ -107,6 +108,14 @@ loadBuildEntry('runtime/draw-settings').catch(reportBuildFailure);
                             <div id="mm-backend-guide"></div>
                         </div>
                     </div>
+                    <div id="mm-gemini-auth" class="form-group" hidden>
+                        <span class="form-label" id="mm-auth-label" data-copy="geminiAuth"></span>
+                        <div class="btn-group" role="group" aria-labelledby="mm-auth-label" aria-describedby="mm-auth-hint">
+                            <button class="btn mm-send-mode" type="button" data-auth-mode="native" data-copy="nativeAuth"></button>
+                            <button class="btn mm-send-mode" type="button" data-auth-mode="bearer" data-copy="bearerAuth"></button>
+                        </div>
+                        <p id="mm-auth-hint" class="form-hint" data-copy="geminiAuthHint"></p>
+                    </div>
                     <div id="mm-image-api" class="form-group" hidden>
                         <span class="form-label" id="mm-image-api-label" data-copy="imageApi"></span>
                         <div class="btn-group" role="group" aria-labelledby="mm-image-api-label">
@@ -140,7 +149,18 @@ loadBuildEntry('runtime/draw-settings').catch(reportBuildFailure);
                     <div class="form-row" id="mm-model-options"></div>
                     <label class="form-group"><span class="form-label" data-copy="maxImages"></span><input name="maxImages" class="input" type="number" step="1" required aria-describedby="mm-max-images-hint"><span id="mm-max-images-hint" class="form-hint" data-copy="maxImagesHint"></span></label>
                     <label class="form-group"><span class="form-label" data-copy="prefix"></span><textarea name="positivePrefix" class="input" rows="3"></textarea></label>
+                    <div class="form-group mm-style" role="group" aria-labelledby="mm-style-label">
+                        <span class="form-label" id="mm-style-label" data-copy="styleReferences"></span>
+                        <div id="mm-style-tiles">
+                            <button type="button" id="mm-style-add" class="btn" data-label="addStyle"><i class="fa-solid fa-plus" aria-hidden="true"></i></button>
+                        </div>
+                        <input id="mm-style-files" type="file" multiple hidden>
+                        <label class="mm-style-toggle"><input type="checkbox" name="styleReferenceEnabled"><span data-copy="styleEnabled"></span></label>
+                        <p class="form-hint" data-copy="styleHint"></p>
+                        <div id="mm-style-status" class="status-text" role="status"></div>
+                    </div>
                 </fieldset>
+                <dialog id="mm-style-preview" data-label="previewStyle"><img alt=""><button type="button" data-label="close">×</button></dialog>
                 <div class="card mm-shared-settings">
                     <label class="form-group">
                         <span class="form-label" data-copy="imageTitle"></span>

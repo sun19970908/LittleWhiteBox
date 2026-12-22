@@ -133,7 +133,7 @@ function expectedHistory(provider, wires, round) {
     const protocol = protocolOf(provider);
     const hosted = isHost(provider);
     const history = protocol === 'openai-responses'
-        ? [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: user.content }] }]
+        ? [system, { type: 'message', role: 'user', content: [{ type: 'input_text', text: user.content }] }]
         : protocol === 'google' && !hosted
             ? [{ role: 'user', parts: [{ text: user.content }] }]
             : protocol === 'anthropic' && !hosted
@@ -161,7 +161,8 @@ function expectedHistory(provider, wires, round) {
                     tool_use_id: call.id, content: JSON.stringify(values[previous][index]) })) });
             } else {
                 history.push(...wire.calls.map((call, index) => ({ role: 'tool', tool_call_id: call.id,
-                    content: JSON.stringify(values[previous][index]), ...(protocol === 'openai-compatible' ? {} : { toolName: call.name }) })));
+                    // The hosted Google converter uses the name; hosted Claude pairs results by ID.
+                    content: JSON.stringify(values[previous][index]), ...(provider === 'sillytavern-google' ? { toolName: call.name } : {}) })));
             }
         }
     }
@@ -183,7 +184,7 @@ function assertRequest(provider, streaming, request, wires, round) {
         assert.equal(request.url, { 'openai-compatible': '/v1/chat/completions', 'openai-responses': '/v1/responses', anthropic: '/v1/messages' }[protocol]);
         assert.equal(body.stream === true, streaming);
     }
-    if (protocol === 'openai-responses') assert.equal(body.instructions, system.content);
+    if (protocol === 'openai-responses') assert.equal(Object.hasOwn(body, 'instructions'), false);
     else if (protocol === 'anthropic' && !hosted) assert.equal(body.system, system.content);
     else if (protocol === 'google' && !hosted) assert.deepEqual(body.systemInstruction.parts, [{ text: system.content }]);
     assert.deepEqual(body[protocol === 'openai-responses' ? 'input' : protocol === 'google' && !hosted ? 'contents' : 'messages'],
@@ -252,10 +253,10 @@ test('public main sessions replay caller-owned JSON history through every provid
                 loadCore: async () => ({ ...agentCore, createAgentAdapter: config =>
                     agentCore.createAgentAdapter(config, isHost(provider) ? { hostClient } : {}) }),
             });
-            const session = await api.openSession({ api: 'main' });
+            const session = await api.openSession();
             t.after(() => session.dispose());
             // An open session owns a provider-config snapshot, not a mutable settings reference.
-            Object.assign(settings.presets['fixture-main'], { model: 'changed-fixture', temperature: 1.2, maxTokens: 1 });
+            Object.assign(settings.services[0].models[0], { model: 'changed-fixture', temperature: 1.2, maxTokens: 1 });
             const messages = clone([system, user]);
             const progress = [];
             for (let round = 0; round < 3; round++) {

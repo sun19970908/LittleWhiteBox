@@ -140,6 +140,8 @@ function buildHostClaudeMessages(task = {}) {
         const preservedContent = normalizeAnthropicContent(cloned?.providerPayload?.anthropicContent);
         const topLevelToolUses = buildAnthropicToolUseBlocksFromToolCalls(cloned.tool_calls);
         delete cloned.providerPayload;
+        // SillyTavern converts tool_call_id to tool_use_id but leaves extra message fields in place.
+        if (cloned.role === 'tool') delete cloned.toolName;
         if (cloned.role === 'assistant' && preservedContent && topLevelToolUses.length) {
             delete cloned.tool_calls;
             cloned.content = preservedContent
@@ -473,6 +475,7 @@ export class SillyTavernClaudeAdapter {
         const payload = this.buildPayload(task, protocol, effectiveReasoning);
         let requestInspection = null;
         const onRequest = (request) => {
+            task.onModelDispatch?.();
             requestInspection = this.buildRequestInspection(
                 request,
                 protocol,

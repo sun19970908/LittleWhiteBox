@@ -517,6 +517,7 @@ export class AnthropicAdapter {
         }
         const requestInspection = this.inspectRequest(task, { body, protocol });
         sent.requestInspection = requestInspection;
+        task.onModelDispatch?.();
         let response;
         const toolDraftMap = new Map();
 
@@ -627,6 +628,7 @@ export class AnthropicAdapter {
         // and other requests that do not carry this conversation state cannot replace it.
         if (task.anthropicPromptCache) task.anthropicPromptCache.previous = cacheMatch?.breakpoint;
 
+        task.onModelUsage?.(response.usage);
         const completion = readResponseCompletion('anthropic', response.stop_reason);
         const toolCalls = (response.content || [])
             .filter((item) => item.type === 'tool_use' && item.name)

@@ -1,7 +1,8 @@
 import { MULTIMODAL_COPY as COPY } from './copy.js';
 import { normalizeMaxImagesOverride } from '../../shared/max-images-override.js';
 import { normalizeLayout } from '../../shared/scene-planner-layout.js';
-import { NATURAL_PROMPT_DEFAULTS, normalizeNaturalFieldDescriptions } from './prompts.js';
+import { NATURAL_PROMPT_DEFAULTS, normalizeNaturalPromptField } from './prompts.js';
+import references from '../../shared/reference-image-contract.cjs';
 import protocol from '../../shared/multimodal-image-protocol.cjs';
 import { formatOpenAiImageError } from './openai-image-errors.js';
 
@@ -17,7 +18,8 @@ export const OPENAI_BACKGROUNDS = Object.freeze(['auto', 'opaque', 'transparent'
 export const OPENAI_OUTPUT_FORMATS = protocol.OPENAI_IMAGE_OUTPUT_FORMATS;
 const API_FIELDS = Object.freeze(['apiBaseUrl', 'apiKey', 'timeout', 'sendMode']);
 const OPENAI_API_FIELDS = Object.freeze([...API_FIELDS, 'imageApi', 'responsesModel']);
-export const apiFieldsFor = provider => provider === 'openai' ? OPENAI_API_FIELDS : API_FIELDS;
+const GEMINI_API_FIELDS = Object.freeze([...API_FIELDS, 'authMode']);
+export const apiFieldsFor = provider => provider === 'openai' ? OPENAI_API_FIELDS : GEMINI_API_FIELDS;
 const DEFAULT_SEND_MODE = 'frontend';
 
 export function providerDefinition(provider) {
@@ -29,21 +31,37 @@ export function defaultParams(provider) {
     return provider === 'gemini' ? { model, aspectRatio: '1:1', imageSize: '1K' }
         : { model, size: 'auto', quality: 'auto', background: 'auto', outputFormat: protocol.readOpenAiImageOutputFormat() };
 }
+export function promptFields(source = NATURAL_PROMPT_DEFAULTS) {
+    const fields = {};
+    for (const field of Object.keys(NATURAL_PROMPT_DEFAULTS)) {
+        if (['characterReferenceGuide', 'styleReferenceGuide'].includes(field) && source[field] === undefined) {
+            fields[field] = NATURAL_PROMPT_DEFAULTS[field];
+            continue;
+        }
+        if (typeof source[field] !== 'string') throw new TypeError(COPY.invalidParameter(field));
+        fields[field] = normalizeNaturalPromptField(field, source[field]);
+    }
+    return fields;
+}
 export function createDefaultSettings(provider) {
     const config = { apiBaseUrl: providerDefinition(provider).baseUrl, apiKey: '', timeout: 180000, sendMode: DEFAULT_SEND_MODE,
-        ...(provider === 'openai' ? protocol.readOpenAiImageApi() : {}) };
+        ...validateImageApi(provider) };
     return { ...config,
         apiPresets: [{ id: 'default', name: COPY.defaultPreset, config: { ...config } }], activeApiPresetId: 'default',
-        paramsPresets: [{ id: 'default', name: COPY.defaultPreset, positivePrefix: '', params: defaultParams(provider), maxImages: 1 }],
+        paramsPresets: [{ id: 'default', name: COPY.defaultPreset, positivePrefix: '', params: defaultParams(provider), maxImages: 1,
+            styleReferenceEnabled: false, styleReferenceFiles: [] }],
         selectedParamsPresetId: 'default', mode: 'manual',
         showFloatingButton: true, showFloorButton: true, overrideSize: 'default', overrideMaxImages: null,
-        promptPresets: [{ id: 'default', name: COPY.defaultPreset, ...NATURAL_PROMPT_DEFAULTS }], selectedPromptPresetId: 'default',
+        promptPresets: [{ id: 'default', name: COPY.defaultPreset, ...promptFields() }], selectedPromptPresetId: 'default',
     };
 }
 export function getActiveParamsPreset(settings) {
     const preset = settings.paramsPresets.find(item => item.id === settings.selectedParamsPresetId);
     if (!preset) throw new TypeError(COPY.missingPreset);
     return preset;
+}
+export function activeStyleFiles(preset) {
+    return preset.styleReferenceEnabled === true ? references.validateStyleFiles(preset.styleReferenceFiles) : [];
 }
 export function validateParams(provider, params) {
     const defaults = defaultParams(provider);
@@ -80,9 +98,10 @@ export function getEffectiveParams(provider, settings, overrides = {}) {
     const size = overrideSize === 'default' ? {} : { [provider === 'gemini' ? 'aspectRatio' : 'size']: overrideSize };
     return validateParams(provider, { ...getActiveParamsPreset(settings).params, ...size, ...overrides });
 }
-export function validateOpenAiImageApi(config) {
-    try { return protocol.readOpenAiImageApi(config); }
+export function validateImageApi(provider, config = {}) {
+    try { return provider === 'openai' ? protocol.readOpenAiImageApi(config) : protocol.readGeminiAuth(config); }
     catch (error) {
+        if (provider === 'gemini') error.message = COPY.invalidGeminiAuth;
         if (error.code === protocol.OPENAI_IMAGE_CODES.invalidApi) error.message = COPY.invalidImageApi;
         if (error.code === protocol.OPENAI_IMAGE_CODES.missingModel) error.message = COPY.missingResponsesModel;
         throw error;
@@ -97,9 +116,8 @@ export function validateConnection(provider, config) {
     if (!Number.isInteger(config.timeout) || config.timeout < 10000 || config.timeout > 600000) throw new TypeError(COPY.invalidParameter('timeout'));
     const { sendMode = DEFAULT_SEND_MODE } = config;
     if (!['frontend', 'backend'].includes(sendMode)) throw new TypeError(COPY.sendModeInvalid);
-    const imageConnection = provider === 'openai' ? {
-        ...validateOpenAiImageApi(config), responsesModel: typeof config.responsesModel === 'string' ? config.responsesModel.trim() : '',
-    } : {};
+    const imageConnection = validateImageApi(provider, config);
+    if (provider === 'openai') imageConnection.responsesModel = typeof config.responsesModel === 'string' ? config.responsesModel.trim() : '';
     return { apiBaseUrl: url.href.replace(/\/+$/, ''), apiKey: config.apiKey.trim(), timeout: config.timeout, sendMode, ...imageConnection };
 }
 function validatePresetList(list, selected) {
@@ -129,16 +147,14 @@ export function normalizeSettings(provider, saved) {
         activeApiPresetId: saved.activeApiPresetId,
         paramsPresets: saved.paramsPresets.map(item => {
             if (typeof item.positivePrefix !== 'string' || normalizeMaxImagesOverride(item.maxImages) !== item.maxImages || item.maxImages === null) throw new TypeError(COPY.invalidSettings);
-            return { id: item.id, name: item.name.trim(), positivePrefix: item.positivePrefix, params: validateParams(provider, item.params), maxImages: item.maxImages };
+            const styleReferenceFiles = references.validateStyleFiles(item.styleReferenceFiles);
+            return { id: item.id, name: item.name.trim(), positivePrefix: item.positivePrefix, params: validateParams(provider, item.params), maxImages: item.maxImages,
+                styleReferenceEnabled: item.styleReferenceEnabled === true && styleReferenceFiles.length > 0, styleReferenceFiles: [...styleReferenceFiles] };
         }), selectedParamsPresetId: saved.selectedParamsPresetId, mode: saved.mode,
         showFloatingButton: saved.showFloatingButton, showFloorButton: saved.showFloorButton,
         overrideSize: saved.overrideSize, overrideMaxImages: saved.overrideMaxImages,
         promptPresets: saved.promptPresets.map(item => {
-            const prompt = { id: item.id, name: item.name.trim() };
-            for (const field of Object.keys(NATURAL_PROMPT_DEFAULTS)) {
-                if (typeof item[field] !== 'string') throw new TypeError(COPY.invalidParameter(field));
-                prompt[field] = field === 'fieldDescriptions' ? normalizeNaturalFieldDescriptions(item[field]) : item[field];
-            }
+            const prompt = { id: item.id, name: item.name.trim(), ...promptFields(item) };
             if (item.layout !== undefined) prompt.layout = normalizeLayout(item.layout).layout;
             return prompt;
         }), selectedPromptPresetId: saved.selectedPromptPresetId,

@@ -1,6 +1,10 @@
 import { getVibeModelKey as getVibeModelKeyLocal, clampVibeInfoExtracted as clampVibeInfoLocal, vibeEncodingKey as vibeEncodingKeyLocal, normalizeVibeEncodings as sanitizeVibeEncodings, clampVibeStrength, resolvePresetVibes } from './vibe.js';
 import { isNovelV45Model } from './novel-model-capabilities.js';
-import { CHARACTER_REFERENCE_COPY as REF_COPY, CHARACTER_REFERENCE_FORMATS, CHARACTER_REFERENCE_SAVE_ACK_MS, characterReferenceUrl, prepareCharacterReferenceFile } from './character-reference-files.js';
+import { DRAW_BACKEND_COPY } from '../../shared/draw-backend-copy.js';
+import { CHARACTER_REFERENCE_COPY as REF_COPY, CHARACTER_REFERENCE_SAVE_ACK_MS } from './character-reference-files.js';
+import { createCharacterReferenceEditor } from '../../shared/character-reference-editor.js';
+import { setCharacterReference } from '../../shared/character-reference.js';
+import { cardOptions } from '../../shared/character-card-scope.js';
 import { GALLERY_JPEG_COPY } from '../../shared/gallery-image-codec.js';
 import { DOMPurify } from '../../../../../../../../lib.js';
 import { createGalleryImageWindow } from '../../shared/gallery-image-window.js';
@@ -165,7 +169,6 @@ let state = {
     selectedPromptPresetId: null,
     modelGuideDefaults: {},
     modelCapabilities: {},
-    backendPluginStatus: null,
     messageFilterRules: [],
     // 分组预设：预设与应用记录来自宿主 INIT_DATA（真实数据）；activeAvatars / hostCharacters 之后由 GROUP_PRESET_CONTEXT 刷新。
     characterGroupPresets: [],
@@ -176,7 +179,6 @@ let state = {
 
 let gallerySummary = {};
 // 每个角色已加载的图组与分页状态，结构见“分批加载”一节。
-let backendCopy;
 let loadedCharPreviews = {};
 // 图片管理分批加载：每批图组数、请求丢失的判定时间；每个角色同一时间只有一个在途的页请求。
 const GALLERY_PAGE_SIZE = 24;
@@ -476,7 +478,7 @@ function updateSendModeUI(mode) {
 }
 
 function requestBackendPluginCheck() {
-    setBackendStatusUI('checking', backendCopy.checking);
+    setBackendStatusUI('checking', DRAW_BACKEND_COPY.checking);
     postToParent({ type: 'CHECK_BACKEND_PLUGIN' });
 }
 
@@ -485,52 +487,6 @@ function setBackendStatusUI(state, text) {
     const txt = $('nd_backend_status_text');
     if (dot) dot.className = 'nd-status-dot ' + (state === 'ok' ? 'ok' : state === 'bad' ? 'bad' : 'checking');
     if (txt) txt.textContent = text || '';
-}
-
-function isVersionAtLeast(version, minimum) {
-    const current = String(version || '').split('.').map(part => Number.parseInt(part, 10) || 0);
-    const required = String(minimum || '').split('.').map(part => Number.parseInt(part, 10) || 0);
-    for (let index = 0; index < Math.max(current.length, required.length); index++) {
-        if ((current[index] || 0) !== (required[index] || 0)) return (current[index] || 0) > (required[index] || 0);
-    }
-    return true;
-}
-
-function renderBackendPluginStatus() {
-    const st = state.backendPluginStatus;
-    if (!st) return;
-    const copy = state.backendPluginCopy;
-    if (!st.ready) {
-        const reasonText = st.reason === 'outdated'
-            ? copy.outdated
-            : st.reason === 'unreachable'
-                ? copy.unreachable
-                : st.reason === 'not_installed'
-                    ? copy.notInstalled
-                    : copy.unavailable;
-        setBackendStatusUI('bad', reasonText);
-        return;
-    }
-    const model = $('nd_model_sel')?.value === 'custom' ? $('nd_model')?.value : $('nd_model_sel')?.value;
-    const isV5 = getModelCapability(model).family === 'v5';
-    const capabilities = Array.isArray(st.capabilities) ? st.capabilities : [];
-    const usesBackgroundJobs = getSendMode() === 'backend' && $('nd_use_backend_jobs')?.checked === true;
-    const supportsBackgroundJobs = isVersionAtLeast(st.version, st.minimumVersion)
-        && capabilities.includes('image-batch-jobs-v1')
-        && capabilities.includes('draw-runs-v1')
-        && capabilities.includes('draw-run-runtime-v4')
-        && (!isV5 || capabilities.includes('novelai-v5-final-image-v1'));
-    if (usesBackgroundJobs && !supportsBackgroundJobs) {
-        setBackendStatusUI('bad', copy.backgroundUnsupported);
-        return;
-    }
-    const supportsV5 = isVersionAtLeast(st.version, st.minimumVersion)
-        && capabilities.includes('v5-msgpack-stream');
-    if (isV5 && !supportsV5) {
-        setBackendStatusUI('bad', copy.v5Unsupported);
-        return;
-    }
-    setBackendStatusUI('ok', copy.ready);
 }
 
 function getSendMode() {
@@ -643,11 +599,6 @@ function normalizeCharType(type) {
     return knownTypes.has(type) ? type : 'custom';
 }
 
-// 有效启用 = 所在分组是开的 且 角色自己 enabled !== false（模块未加载时只看角色自己）。
-function isCharacterEffectivelyEnabled(char, library = getCharacterLibrary()) {
-    return CL ? CL.isCharacterEffectivelyEnabled(library, char) : char.enabled !== false;
-}
-
 // 角色所在分组是否关闭（未分组、分组不存在都算开）。
 function isCharacterGroupClosed(char, library = getCharacterLibrary()) {
     return CL ? !CL.isGroupEnabled(library, char.groupId || '') : false;
@@ -680,6 +631,8 @@ function getFilteredCharacters(chars = []) {
     const typeFilter = charFilters.type || 'all';
     const statusFilter = charFilters.status || 'all';
     const library = getCharacterLibrary();
+    const enabledIds = CL && ['enabled', 'disabled'].includes(statusFilter)
+        ? new Set(CL.selectEnabledCharacters(library).map(c => c.id)) : null;
 
     return chars.filter(char => {
         // 多形态角色：搜索覆盖每个形态的名称与内容，类型 / 状态筛选按形态汇总（没有额外形态时就是角色自己的字段）。
@@ -687,6 +640,7 @@ function getFilteredCharacters(chars = []) {
         if (query) {
             const haystack = [
                 char.name,
+                char.cardAvatar,
                 ...(char.aliases || []),
                 ...forms.flatMap(form => [
                     form.name,
@@ -713,8 +667,9 @@ function getFilteredCharacters(chars = []) {
         if (statusFilter === 'danbooru' && !forms.some(form => !!form.danbooruTag)) return false;
         if (statusFilter === 'negative' && !forms.some(form => !!form.negativeTags)) return false;
         // “已启用”= 有效启用；“已停用”= 自己关了或所在分组关了。
-        if (statusFilter === 'enabled' && !isCharacterEffectivelyEnabled(char, library)) return false;
-        if (statusFilter === 'disabled' && isCharacterEffectivelyEnabled(char, library)) return false;
+        const enabled = enabledIds ? enabledIds.has(char.id) : char.enabled !== false;
+        if (statusFilter === 'enabled' && !enabled) return false;
+        if (statusFilter === 'disabled' && enabled) return false;
 
         return true;
     });
@@ -735,7 +690,7 @@ function updateCharacterPanelMeta(allChars, filteredChars) {
     $('nd_char_stat_danbooru').textContent = String(danbooruCount);
     // 已启用 / 500 上限都按有效启用算：关闭分组里的角色不参与出图，也不计入后台请求的 knownCharacters。
     const enabledCount = CL
-        ? CL.countEnabledCharacters({ characters: allChars, groups: state.characterGroups || [] })
+        ? CL.countEnabledCharacters({ ...getCharacterLibrary(), characters: allChars })
         : allChars.filter(char => char.enabled !== false).length;
     $('nd_char_stat_enabled').textContent = String(enabledCount);
     $('nd_char_stat_groups').textContent = String((state.characterGroups || []).length);
@@ -799,7 +754,7 @@ function charFiltersActive() {
 }
 
 function getCharacterLibrary() {
-    return { characters: state.characterTags || [], groups: state.characterGroups || [] };
+    return { characters: state.characterTags || [], groups: state.characterGroups || [], activeAvatars: state.activeAvatars };
 }
 
 // 已保存的角色：不含还没点“保存”的空白草稿。持久化、撤销快照、指纹、导出都只看这一份。
@@ -1662,82 +1617,38 @@ function editingCardOf(id) {
 }
 
 const referenceSaves = new Map();
-
-function renderCharacterReference(char) {
-    const file = char.novelReferenceFile;
-    const save = referenceSaves.get(char.id);
-    const disabled = save?.pending ? ' aria-disabled="true"' : '';
-    return `
-        <span class="form-label">${REF_COPY.label}</span>
-        <img ${file ? `src="${escapeHtml(characterReferenceUrl(file))}"` : 'hidden'} alt="${REF_COPY.label}">
-        <button type="button" class="btn btn-sm" data-action="pick-reference"${disabled}>${file ? REF_COPY.replace : REF_COPY.add}</button>
-        <button type="button" class="btn btn-sm" data-action="remove-reference"${disabled}${file ? '' : ' hidden'}>${REF_COPY.remove}</button>
-        <input type="file" class="nd-character-reference-input" accept="${CHARACTER_REFERENCE_FORMATS}" hidden>
-        <small class="form-hint">${REF_COPY.cost}</small>
-        <span class="status-text ${save?.pending ? '' : 'error'}" role="status">${escapeHtml(save?.text || '')}</span>`;
-}
-
-function refreshCharacterReference(id) {
-    const char = state.characterTags.find(item => item.id === id);
-    const row = editingCardOf(id)?.querySelector('.nd-character-reference');
-    if (!char || !row) return;
-    const file = char.novelReferenceFile;
-    const save = referenceSaves.get(id);
-    const pic = row.querySelector('img');
-    const pick = row.querySelector('[data-action="pick-reference"]');
-    const remove = row.querySelector('[data-action="remove-reference"]');
-    const status = row.querySelector('[role="status"]');
-    pic.hidden = !file;
-    if (file) pic.setAttribute('src', characterReferenceUrl(file));
-    else pic.removeAttribute('src');
-    pick.textContent = file ? REF_COPY.replace : REF_COPY.add;
-    for (const button of [pick, remove]) {
-        if (save?.pending) button.setAttribute('aria-disabled', 'true');
-        else button.removeAttribute('aria-disabled');
-    }
-    // Keep the current control mounted. If it ceases to apply, move only its own focus.
-    if (!file && document.activeElement === remove) pick.focus();
-    remove.hidden = !file;
-    status.textContent = save?.text || '';
-    status.classList.toggle('error', !save?.pending);
-}
-
-async function saveCharacterReference(id, file) {
-    if (referenceSaves.get(id)?.pending) return;
-    const requestId = `character-reference-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    referenceSaves.set(id, { requestId, pending: true, text: REF_COPY.saving });
-    refreshCharacterReference(id);
-    try {
-        // First save includes the draft in its payload before its receipt arrives.
+const mountCharacterReference = createCharacterReferenceEditor({
+    provider: 'novelai',
+    async prepare(id) {
         if (draftCharacters.has(id) || charSavePending?.newCharacterId === id) {
             const result = await charAutoSave?.saver.flush();
             if (draftCharacters.has(id)) throw new Error(result?.error || '请先填写角色名称');
         }
-        const bytes = file ? await prepareCharacterReferenceFile(file) : null;
-        referenceSaves.get(id).timer = setTimeout(() =>
-            receiveCharacterReferenceStatus({ requestId, characterId: id, state: 'error' }), CHARACTER_REFERENCE_SAVE_ACK_MS);
-        postToParent({ type: 'SAVE_CHARACTER_REFERENCE', characterId: id, requestId, bytes });
-    } catch (error) {
-        clearTimeout(referenceSaves.get(id)?.timer);
-        referenceSaves.set(id, { text: error.message });
-        refreshCharacterReference(id);
-    }
-}
+    },
+    save(change) {
+        return new Promise((resolve, reject) => {
+            const requestId = `character-reference-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+            const timer = setTimeout(() => receiveCharacterReferenceStatus({ requestId, state: 'error' }),
+                CHARACTER_REFERENCE_SAVE_ACK_MS);
+            referenceSaves.set(requestId, { resolve, reject, timer, id: change.characterId });
+            postToParent({ type: 'SAVE_CHARACTER_REFERENCE', requestId, ...change });
+        });
+    },
+});
 
 function receiveCharacterReferenceStatus(data) {
-    const { requestId, characterId: id, filename } = data;
-    const pending = referenceSaves.get(id);
-    if (pending?.requestId !== requestId) return;
+    const pending = referenceSaves.get(data.requestId);
+    if (!pending) return;
     clearTimeout(pending.timer);
-    if (data.state === 'success') {
-        referenceSaves.delete(id);
-        const char = state.characterTags.find(item => item.id === id);
-        if (char) {
-            if (filename) char.novelReferenceFile = filename;
-            else delete char.novelReferenceFile;
-        }
-    } else referenceSaves.set(id, { text: data.text || REF_COPY.saveFailed });
-    refreshCharacterReference(id);
+    referenceSaves.delete(data.requestId);
+    if (data.state !== 'success') {
+        pending.reject(new Error(data.text || REF_COPY.saveFailed));
+        return;
+    }
+    const char = state.characterTags.find(item => item.id === pending.id);
+    const reference = data.reference ?? null;
+    if (char) setCharacterReference(char, reference);
+    pending.resolve(reference);
 }
 
 // 发出保存并等宿主回执（STATUS，target: 'char-tags'）；失败或超时返回 false。
@@ -1941,6 +1852,7 @@ function readEditingDraft() {
         id: editingCharId,
         name: value('.char-edit-name'),
         aliases: value('.char-edit-aliases'),
+        cardAvatar: value('.char-edit-card'),
     };
     // 多形态布局：每个形态卡片读成一个编辑模型（折叠 / 展开状态一并带上，重绘后恢复）。
     const forms = collectFormModels(card, { keepEmpty: true, withUiState: true });
@@ -2185,6 +2097,9 @@ function renderCharList({ keepDraft = false } = {}) {
             const draft = editingDraft && editingDraft.id === c.id ? editingDraft : null;
             const formName = draft ? draft.name : (c.name || '');
             const formAliases = draft ? draft.aliases : (c.aliases || []).join(', ');
+            const selectedCard = draft?.cardAvatar ?? c.cardAvatar ?? '';
+            const bindingOptions = cardOptions(state.hostCharacters || [], selectedCard, state.activeAvatars)
+                .map(([value, title]) => `<option value="${escapeHtml(value)}"${selectedCard === value ? ' selected' : ''}>${escapeHtml(title)}</option>`).join('');
             const isMulti = draft ? draft.multi === true : hasMultipleForms(c);
             const sectionCtx = { charId: c.id, escapeHtml, danbooruEnabled: !!state.danbooruLocalDB };
             const nameHtml = `
@@ -2232,8 +2147,12 @@ function renderCharList({ keepDraft = false } = {}) {
                 ${summary}
                 <div class="char-edit-form">
                     ${nameRowHtml}
-                    <div class="nd-character-reference">${renderCharacterReference(c)}</div>
+                    <div data-reference-editor></div>
                     ${aliasesHtml}
+                    <div class="form-group">
+                        <label class="form-label">绑定角色卡 · 仅在这张卡或其群聊生效</label>
+                        <select class="input char-edit-card" aria-label="绑定角色卡">${bindingOptions}</select>
+                    </div>
                     ${formsHtml}
                     ${renderCharacterEditorNote()}
                 </div>
@@ -2247,6 +2166,12 @@ function renderCharList({ keepDraft = false } = {}) {
     };
     const groupScroll = captureGroupScroll(list);
     list.innerHTML = DOMPurify.sanitize(renderGroupedCharacterSections(filteredChars, renderCard));
+    const referenceEditor = list.querySelector('[data-reference-editor]');
+    if (referenceEditor) {
+        const id = referenceEditor.closest('.char-card').dataset.id;
+        const character = state.characterTags.find(item => item.id === id);
+        if (character) referenceEditor.replaceWith(mountCharacterReference(document, character));
+    }
     restoreGroupScroll(list, groupScroll);
     groupHeights?.apply({ validGroupIds: groups.map(group => group.id) });
 
@@ -2334,12 +2259,7 @@ function revealEditorSection(section, id, trigger) {
 const insertSanitizedHtml = (target, html, position = 'beforeend') => target.insertAdjacentHTML(position, DOMPurify.sanitize(html));
 
 function handleCharAction(action, id, card, trigger, event) {
-    if (action === 'pick-reference') {
-        if (referenceSaves.get(id)?.pending) return;
-        card?.querySelector('.nd-character-reference-input')?.click();
-    } else if (action === 'remove-reference') {
-        observeBackgroundTask(saveCharacterReference(id, null), { source: import.meta.url, operation: 'removeCharacterReference' });
-    } else if (action === 'menu') {
+    if (action === 'menu') {
         if (trigger) getCardMenu()?.toggle(trigger);
     } else if (action === 'toggle-enabled') {
         const char = state.characterTags.find(c => c.id === id);
@@ -3812,7 +3732,6 @@ function fillApiConfigForm(config) {
     $('nd_timeout').value = next.timeout / 1000;
     $('nd_delay').value = `${next.requestDelay.min}-${next.requestDelay.max}`;
     updateSendModeUI(next.sendMode);
-    renderBackendPluginStatus();
 }
 
 function renderApiPresetBar() {
@@ -5505,7 +5424,6 @@ function updateModelOptions() {
     $('nd_max_chars').value = Math.min(characterLimit, Math.max(0, Number($('nd_max_chars').value) || 0));
     applyModelGuideForCurrentModel();
     requestPromptChainPreview();
-    renderBackendPluginStatus();
 }
 
 function collectParamsPreset() {
@@ -5559,7 +5477,6 @@ window.addEventListener('message', event => {
                 vibeEncodingItems.clear();
                 for (const id of data.settings.vibeEncodingIds) vibeEncodingItems.add(id);
             }
-            backendCopy = data.backendCopy;
             console.log('[ND-UI] INIT_DATA received — autoLearn=%s, advMode=%s, promptPresets:',
                 data.settings?.autoLearnCharacters, data.settings?.advancedMode,
                 JSON.stringify((data.settings?.promptPresets || []).map(p => p.name)));
@@ -5712,9 +5629,7 @@ window.addEventListener('message', event => {
             break;
 
         case 'BACKEND_PLUGIN_STATUS': {
-            state.backendPluginStatus = data.status || {};
-            state.backendPluginCopy = data.copy;
-            renderBackendPluginStatus();
+            setBackendStatusUI(data.reason ? 'bad' : 'ok', data.message);
             break;
         }
 
@@ -5967,7 +5882,6 @@ function initializePage() {
     $('nd_use_backend_jobs').addEventListener('change', () => {
         if (apiPresetBar?.isBusy()) return;
         updateSendModeUI(getSendMode());
-        renderBackendPluginStatus();
         submitApiConfig();
     });
     $('nd_backend_recheck').addEventListener('click', () => requestBackendPluginCheck());
@@ -6076,13 +5990,6 @@ function initializePage() {
     
     // 角色编辑卡里的文本框（外貌 / 条目标签）随内容长高；折叠 / 展开、重绘、宽度变化后自动补量。
     installTextareaAutofit($('nd_char_list'));
-    $('nd_char_list').addEventListener('change', event => {
-        if (!event.target.matches('.nd-character-reference-input')) return;
-        const file = event.target.files?.[0];
-        event.target.value = '';
-        const id = event.target.closest('.char-card')?.dataset.id;
-        if (file && id) observeBackgroundTask(saveCharacterReference(id, file), { source: import.meta.url, operation: 'uploadCharacterReference' });
-    });
     $('nd_char_list').addEventListener('click', e => {
         const groupBtn = e.target.closest('[data-group-action]');
         if (groupBtn) {

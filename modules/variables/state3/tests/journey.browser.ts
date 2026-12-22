@@ -319,12 +319,12 @@ export async function verifyNativeChat(api: State3Api) {
     // eslint-disable-next-line no-unsanitized/method -- Fixed official host URL.
     const openai = await import(/* @vite-ignore */ openaiUrl) as { oai_settings: { stream_openai: boolean; openai_max_context: number } };
     const oldStream = openai.oai_settings.stream_openai, oldBudget = openai.oai_settings.openai_max_context, connection = host.online_status;
-    const session = await agent.openSession({ api: 'main' });
+    const session = await agent.openSession();
     const updates: AgentChatInput[] = [], responses: AgentChatResult[] = [];
     let rpMessages: AgentChatInput['messages'] = [], rp: AgentChatResult | undefined, forwarded = false;
     const before = accepted(await api.inspect()).state, previous = api.lastResult();
     try {
-        api.saveSettings({ ...settings, auto: true, source: 'main' });
+        api.saveSettings({ ...settings, auto: true });
         openai.oai_settings.stream_openai = false; openai.oai_settings.openai_max_context = 32768;
         host.setOnlineStatus('acceptance-agent-transport');
         window.xiaobaixAgent = { ...agent, async openSession(options) {
@@ -367,7 +367,8 @@ export async function verifyUpdaterRecovery(api: State3Api) {
     ctx.chat.push(message); host.addOneMessage(message);
     const before = accepted(await api.inspect()).state, requests: AgentChatInput[] = [];
     const response = (input: unknown): AgentChatResult => {
-        const call = { id: 'acceptance-' + requests.length, name: 'write', arguments: JSON.stringify({ state: input }) };
+        const call = { id: 'acceptance-' + requests.length, name: 'write', arguments: JSON.stringify(Array.isArray(input) && !input.length
+            ? { state: [], noChangeReason: '众人只是休息，先前误改了自动计算的生命上限。' } : { state: input }) };
         return { text: '', thoughts: [], provider: 'acceptance', model: 'controlled', completion: 'complete', truncated: false, toolCalls: [call],
             reply: { role: 'assistant', content: '', tool_calls: [{ id: call.id, type: 'function', function: { name: call.name, arguments: call.arguments } }] } };
     };

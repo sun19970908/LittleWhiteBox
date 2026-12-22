@@ -1,5 +1,5 @@
 import { build } from 'esbuild';
-import { outputRoot } from './build/output-root.mjs';
+import { generated, outputRoot } from './build/output-root.mjs';
 import { stagedInputs } from './build/staged-inputs.mjs';
 import { optionalRuntimeDependencies } from './build/optional-dependencies.mjs';
 import { builtinModules, createRequire } from 'node:module';
@@ -240,10 +240,10 @@ const workerPlugin = { name: 'drawing-tool-worker', setup(context) {
     context.onResolve({ filter: /^lwb:tool-worker$/ }, () => ({ path: 'worker', namespace: 'drawing-worker' }));
     context.onLoad({ filter: /.*/, namespace: 'drawing-worker' }, () => ({ contents: 'export default ' + JSON.stringify(workerSource) }));
 } };
-const decoderAssets = { name: 'drawing-image-decoders', setup(context) {
+const decoderAssets = paths => ({ name: 'drawing-image-decoders', setup(context) {
     context.onLoad({ filter: /[\\/]image-decoder-assets\.mjs$/ }, async () => {
         const require = createRequire(import.meta.url);
-        const assets = await Promise.all(Object.entries(decoderAssetPaths).map(async ([mime, specifier]) => {
+        const assets = await Promise.all(Object.entries(paths).map(async ([mime, specifier]) => {
             const path = require.resolve(specifier);
             return { mime, path, data: (await readFile(path)).toString('base64') };
         }));
@@ -259,27 +259,50 @@ const decoderAssets = { name: 'drawing-image-decoders', setup(context) {
         return { contents: `const codecMeta = { url: 'file:///drawing-image-codec/' };\n${source.replaceAll('import.meta.url', 'codecMeta.url')}`,
             resolveDir: dirname(path) };
     });
+} });
+const referenceWorker = await buildNodeBundle({
+    entryPoint: resolve(projectRoot, 'modules/draw/server/providers/novelai/v5-reference.mjs'),
+    outfile: resolve(outputRoot, '../reference-worker.cjs'), banner: '',
+    plugins: [decoderAssets({ 'image/png': decoderAssetPaths['image/png'] })],
+});
+assertNoRuntimePackages(referenceWorker, 'NovelAI reference worker');
+const referenceWorkerPlugin = { name: 'novelai-reference-worker', setup(context) {
+    context.onLoad({ filter: /[\\/]v5-reference-entry\.cjs$/ }, () => ({
+        contents: 'module.exports = ' + JSON.stringify({ source: referenceWorker.outputFiles[0].text, eval: true }),
+    }));
 } };
 const result = await buildNodeBundle({ entryPoint: runtimeEntryPoint, outfile: bundlePath,
-    banner: '/*! Generated signed server runtime. Do not edit. */', plugins: [workerPlugin, decoderAssets] });
+    banner: '/*! Generated signed server runtime. Do not edit. */',
+    plugins: [workerPlugin, referenceWorkerPlugin, decoderAssets(decoderAssetPaths)] });
 assertNoRuntimePackages(result, 'Server runtime');
 assertNoRuntimePackages(worker, 'Tool worker');
-const packages = await collectBundledPackages({ inputs: { ...result.metafile.inputs, ...worker.metafile.inputs } });
-const parserLicenses = await readFile(resolve(outputRoot, 'modules/draw/server/providers/novelai/vendor/THIRD_PARTY_LICENSES.txt'), 'utf8');
+const packages = await collectBundledPackages({ inputs: {
+    ...result.metafile.inputs, ...worker.metafile.inputs, ...referenceWorker.metafile.inputs,
+} });
+const parserLicenses = await readFile(resolve(outputRoot, generated.parserLicense), 'utf8');
 const bundle = result.outputFiles.find(file => resolve(file.path) === bundlePath);
 if (!bundle) throw new Error('Missing server runtime');
 const { publicKey } = JSON.parse(await readFile(resolve(projectRoot, 'server-plugin/littlewhitebox-server/runtime-public-key.json'), 'utf8'));
 let existing;
 try { existing = JSON.parse(await readFile(resolve(projectRoot, 'dist/server/runtime.json'), 'utf8')); }
 catch (error) { if (error.code !== 'ENOENT') throw error; }
-const descriptor = await signRuntime(bundle.contents, publicKey, existing);
+// A test push can supply a signature without changing the running installation.
+// signRuntime verifies it against the actual bundle and the installed public key.
+const supplied = process.env.LWB_CANDIDATE_SIGNATURE;
+const descriptor = await signRuntime(bundle.contents, publicKey, supplied ? JSON.parse(supplied) : existing)
+    .catch(async error => {
+        if (error.code === 'RUNTIME_SIGNATURE_REQUIRED' && process.env.LWB_CLOUD_CANDIDATE === '1') {
+            await writeFile(resolve(projectRoot, 'output/signature-required'), '1');
+        }
+        throw error;
+    });
 await mkdir(outputDirectory, { recursive: true });
-await mkdir(resolve(outputRoot, 'shared/server-plugin'), { recursive: true });
+await mkdir(dirname(resolve(outputRoot, generated.runtimeBuild)), { recursive: true });
 await Promise.all([
     writeFile(resolve(outputDirectory, 'runtime-' + descriptor.runtimeId + '.cjs'), bundle.contents),
     writeFile(resolve(outputDirectory, 'runtime.json'), JSON.stringify(descriptor, null, 2) + '\n'),
     writeFile(licensesPath, buildLicensesDocument(packages) + '\nBundled NovelAI parser:\n' + parserLicenses),
-    writeFile(resolve(outputRoot, 'shared/server-plugin/runtime-build.js'),
+    writeFile(resolve(outputRoot, generated.runtimeBuild),
         '// Generated by the unified build.\nexport const DRAWING_RUNTIME_ID = ' + JSON.stringify(descriptor.runtimeId)
         + ';\nexport const DRAWING_RUNTIME_ABI = ' + descriptor.abi + ';\n'),
 ]);

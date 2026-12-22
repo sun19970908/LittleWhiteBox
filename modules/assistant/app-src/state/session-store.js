@@ -22,6 +22,7 @@ function serializeMessage(message, normalizeAttachments, normalizeThoughtBlocks,
         sessionId,
         order,
         role: message.role,
+        ...(message.turnUsage && { turnUsage: message.turnUsage }),
         ...(message.localOperation === true ? { localOperation: true } : {}),
         ...(message.compactionEpoch ? { compactionEpoch: message.compactionEpoch } : {}),
         content: String(message.content || ''),
@@ -61,6 +62,7 @@ function normalizeRestoredMessage(message, deps) {
 
     return {
         role: message.role,
+        ...(message.turnUsage && { turnUsage: message.turnUsage }),
         ...(message.localOperation === true ? { localOperation: true } : {}),
         ...(message.compactionEpoch ? { compactionEpoch: message.compactionEpoch } : {}),
         content: String(message.content || ''),
@@ -149,6 +151,7 @@ export function createSessionStore(deps) {
 
         return {
             sessionId,
+            mainUsage: state.modelUsage,
             compactions: state.compactions || [],
             archivedSkillIds: loadedSkillIds([], state.archivedSkillIds),
             messages: activeMessages,
@@ -160,6 +163,7 @@ export function createSessionStore(deps) {
             await assertCurrentSession(metaTable, snapshot.sessionId);
             await sessionsTable.put({
                 id: snapshot.sessionId,
+                mainUsage: snapshot.mainUsage,
                 updatedAt: Date.now(),
                 compactions: snapshot.compactions,
                 archivedSkillIds: snapshot.archivedSkillIds,
@@ -207,6 +211,7 @@ export function createSessionStore(deps) {
                     currentSessionId = nextSessionId;
                     state.assistantSessionId = nextSessionId;
                     state.messages = [];
+                    state.modelUsage = null;
                     state.compactions = [];
                     state.compactionPending = false;
                     state.archivedSkillIds = [];
@@ -239,6 +244,8 @@ export function createSessionStore(deps) {
     function adoptSession(sessionId, session, messages) {
         currentSessionId = sessionId;
         state.assistantSessionId = sessionId;
+        // Older modelUsage totals combined main, delegate and summary calls and cannot be split.
+        state.modelUsage = session?.mainUsage ?? null;
         state.messages = messages.map(message => normalizeRestoredMessage(message, {
             normalizeAttachments, normalizeThoughtBlocks, createRequestId,
         })).filter(Boolean);

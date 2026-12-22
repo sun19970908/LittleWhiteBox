@@ -1,6 +1,8 @@
 import { element, disclosure } from './ui-elements.js';
 import { reportMarkdown } from './report-markdown.js';
 import { MEMORY_CHAT_COPY as copy, memoryChatErrorText } from './chat-copy.js';
+import { PLAN_STATUS } from '../../agent-core/runtime/plan-contract.js';
+import { formatTurnUsage } from '../../agent-core/ui/model-usage.js';
 
 /** Only the changed turn is updated; streamed text is not reparsed as markdown. */
 export function createMemoryChatTurn(turn) {
@@ -9,7 +11,13 @@ export function createMemoryChatTurn(turn) {
     const question = element('div', 'memory-chat-question');
     const questionLabel = element('small', 'memory-chat-speaker', copy.user);
     const questionText = element('p');
-    question.append(questionLabel, questionText);
+    question.append(questionLabel);
+    const shortcut = copy.shortcuts.find(item => item.id === turn.shortcut);
+    if (shortcut) {
+        const instructions = disclosure(`${copy.shortcutLabel}（${shortcut.label}颗粒度）`);
+        instructions.append(questionText);
+        question.append(instructions);
+    } else question.append(questionText);
     const reply = element('div', 'memory-chat-reply');
     const replyLabel = element('small', 'memory-chat-speaker', copy.assistant);
     const answer = element('div', 'memory-chat-answer memory-outcome');
@@ -22,10 +30,12 @@ export function createMemoryChatTurn(turn) {
     const error = element('div', 'memory-chat-turn-error');
     error.setAttribute('role', 'alert');
     const process = disclosure('', 'memory-chat-process');
+    const checklist = element('ol', 'memory-chat-plan');
     const toolList = element('ol', 'memory-chat-tools');
     const toolHint = element('small', 'memory-chat-tools-hint');
-    process.append(toolList, toolHint);
-    reply.append(replyLabel, previous, progress, process, answer, saved, error);
+    process.append(checklist, toolList, toolHint);
+    const usage = element('small', 'memory-chat-turn-usage');
+    reply.append(replyLabel, previous, progress, process, answer, saved, error, usage);
     root.append(question, reply);
     const toolNodes = [];
     let previousAnswer, previousVersion, previousText = '', streaming = false, revision;
@@ -69,18 +79,24 @@ export function createMemoryChatTurn(turn) {
             answer.classList.toggle('is-streaming', busy);
         }
         answer.hidden = !text;
+        usage.textContent = busy ? '' : formatTurnUsage(next.turnUsage);
+        usage.hidden = !usage.textContent;
         previousText = next.previousAnswer || '';
         previous.hidden = !previousText;
         showPrevious();
         saved.dataset.saved = String(next.saved || 0);
         saved.dataset.staged = String(next.staged || 0);
-        saved.textContent = [next.saved > 0 ? copy.saved(next.saved) : '', next.staged > 0 ? copy.staged(next.staged) : ''].filter(Boolean).join(' · ');
+        saved.textContent = [next.saved > 0 ? copy.saved(next.saved) : '', next.staged > 0 ? copy.staged(next.staged) : '',
+            next.indexPending ? copy.indexPending : ''].filter(Boolean).join(' · ');
         saved.hidden = !saved.textContent;
         error.textContent = memoryChatErrorText(next.error);
         error.hidden = !error.textContent;
         const tools = next.tools || [], count = next.toolCount ?? tools.length;
-        process.hidden = !count;
-        process.firstElementChild.textContent = copy.tools(count);
+        process.hidden = !count && !next.plan?.length;
+        process.firstElementChild.textContent = [copy.tools(count), next.reviewed != null && copy.reviewed(next.reviewed)].filter(Boolean).join(' · ');
+        checklist.hidden = !next.plan?.length;
+        if (!checklist.hidden) checklist.replaceChildren(...next.plan.map(step =>
+            element('li', '', `${PLAN_STATUS[step.status]} · ${step.content}`)));
         toolHint.textContent = count > tools.length ? copy.toolsShown(tools.length) : '';
         toolHint.hidden = count <= tools.length;
         for (let index = 0; index < tools.length; index++) {
