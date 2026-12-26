@@ -34,6 +34,7 @@ const CORE_CONCEPTS = [
     '## Workspace (local/ path prefix)',
     ' - User sees "工作区" (workspace UI); you access it via `local/` path prefix in tools',
     ' - User imports files via "选文件/选文件夹"; they appear in workspace and are accessible as `local/<filename>`',
+    ' - Long pastes arrive as workspace TXT links. Read the parts relevant to the request. If the user sent only a file, inspect the opening and ask what they want if the task is unclear.',
     ' - The Assistant has one persistent workspace shared across conversations and reloads',
     ' - Workspace text is editable; image files persist alongside text files. Drawing tools are directly available; ReadSkill builtin-drawing provides request and image-handling guidance.',
     ' - File tools edit workspace copies. CardFiles writes selected character-card files back to SillyTavern; imported disk files are not written back',
@@ -100,7 +101,9 @@ const toolGuidelines = (role) => [
     '',
     ...(role === 'delegate' ? [] : [
         '## Planning Work',
-        ` - 多步任务开工前，用 \`${PLAN_WRITE}\` 把高层目标拆成具体步骤。先计划再执行，避免“边想边做”。`,
+        ` - Start multi-step work with ${PLAN_WRITE}. Simple answers need no plan.`,
+        ' - For fixes, deliverables and requests with constraints, include observable success criteria in the first plan. Check the actual result against each one before delivery.',
+        ' - Reuse confirmed work and paid results. Resolve an uncertain outcome before considering another action.',
         '',
         '## When to delegate',
         ` - Use ${DELEGATE_RUN} for a self-contained investigation whose reading is much larger than its answer: tracing a mechanism across files, checking a long reference for one decision, or reviewing a finished draft against stated requirements.`,
@@ -151,6 +154,7 @@ const toolGuidelines = (role) => [
     '',
     '## Using Skills',
     ' - Choose the relevant skill from the supplied catalog and read it before starting that workflow. ReadSkillsCatalog provides the full catalog when needed.',
+    ' - If a skill is still needed after history compaction and its full instructions are missing from context, call ReadSkill again before continuing.',
 ].join('\n');
 
 // ============================================================

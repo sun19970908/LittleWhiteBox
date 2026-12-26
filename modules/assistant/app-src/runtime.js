@@ -6,7 +6,8 @@ import { readWorkspaceImageById } from '../shared/workspace-images.js';
 import { createDelegateDrawingResults } from '../../draw/assistant/delegate-results.js';
 import { currentCheckpoint, currentHistorySummary, compactionPosition } from './state/compaction-history.js';
 import { taskPlanCheckpointText } from './state/task-plan.js';
-import { PLAN_WRITE, validatePlanWrite } from '../shared/plan-contract.js';
+import { PLAN_WRITE, handedBack } from '../shared/plan-contract.js';
+import { createGoalReview } from './runtime/goal-review.js';
 import { pluginAsset } from '../../../core/build-assets.js';
 import { analyzeJavaScriptApiRequest } from '../runtime-src/jsapi-runtime.js';
 import { withAssistantJsApiManifest } from '../shared/extension-jsapi-manifest.ts';
@@ -32,6 +33,7 @@ import { createHistoryCompactionController, splitMessagesIntoTurns } from './run
 import { projectModelHistory } from './state/message-history.js';
 import { createStreamingMessageController } from './runtime/streaming-messages.js';
 import { settleAssistantRunFailure } from './runtime/run-failure.js';
+import { describeModelRequestFailure, streamInterruption } from './runtime/model-request-error.js';
 import { callReadableWorkspaceTool } from '../shared/workspace-tool-paths.js';
 import { filterSkillTools, isSkillTool, loadedSkillIds } from '../shared/skill-tools.js';
 import { createResponseDelivery, DELIVERY_FINAL_STEP, isDeliveryTool, TOOL_DELIVER } from '../plugins/delivery/protocol.js';
@@ -256,9 +258,9 @@ export function createAssistantRuntime(deps) {
         state.messages.push(prepareMessage(message));
     }
 
-    function pushMessage(message) {
+    function pushMessage(message, files) {
         appendMessage(message);
-        return persistSession();
+        return persistSession(undefined, files);
     }
 
     const {
@@ -642,7 +644,7 @@ export function createAssistantRuntime(deps) {
                 } else if (toolCall.name === PLAN_WRITE) {
                     toolResult = options.role === 'delegate'
                         ? { ok: false, error: 'plan_not_available' }
-                        : validatePlanWrite(parsedArguments);
+                        : { ok: true };
                 } else if (toolCall.name === TOOL_NAMES.TOOL_RESULT_READ) {
                     run.controller.signal.throwIfAborted();
                     toolResult = options.webResults.read(parsedArguments);
@@ -655,12 +657,16 @@ export function createAssistantRuntime(deps) {
                     run.controller.signal.throwIfAborted();
                     toolResult = options.webResults.project(toolResult);
                 } else {
+                    const drawing = toolCall.name === TOOL_NAMES.DRAW_IMAGE && run.goalReview;
+                    const rejected = drawing && drawing.beforeDrawing(parsedArguments);
+                    if (rejected) return rejected;
                     toolResult = await callReadableWorkspaceTool(toolCall.name, parsedArguments, hostArguments =>
                         callHostTool(toolCall.name, hostArguments, {
                             runId: run.id,
                             signal: run.controller.signal,
                             onDispatched: () => advanceToolActivity(toolCall, run, 'running'),
                         }));
+                    if (drawing) drawing.afterDrawing(parsedArguments, toolResult);
                     if (screenshot && toolResult?.ok) {
                         const { blob, label, ...receipt } = toolResult;
                         const copy = await encodeModelImage(blob);
@@ -722,6 +728,7 @@ export function createAssistantRuntime(deps) {
                 throw error;
             }
             const failure = buildToolFailureResult(toolCall.name, parsedArguments, error);
+            if (toolCall.name === TOOL_NAMES.DRAW_IMAGE) run.goalReview?.afterDrawing(parsedArguments, failure);
             const reminder = trackToolErrors && recordToolErrorForLightBrake(run, toolCall.name, failure.error);
             return reminder ? { ...failure, reminder } : failure;
         }
@@ -742,7 +749,8 @@ export function createAssistantRuntime(deps) {
 
     function mainRequestContext(delivery, options = {}) {
         const imageInput = state.activeRun?.imagePolicy?.enabled() ?? imageInputEnabled('main');
-        const tools = resolveToolDefinitions({ role: 'main', imageInput, providerConfig: mainProvider() });
+        const tools = handedBack(state.activeRun?.taskPlan) ? []
+            : resolveToolDefinitions({ role: 'main', imageInput, providerConfig: mainProvider() });
         return { ...options, imageInput, delivery, requestTools: delivery ? [...tools, ...delivery.definitions] : tools,
             ...(mainProvider().provider === 'anthropic' && { anthropicPromptCache }) };
     }
@@ -755,7 +763,7 @@ export function createAssistantRuntime(deps) {
         return updateContextStats(toProviderMessages(messages, { ...options, estimateImages: true }), options.requestTools);
     }
 
-    async function runAssistantLoop(run, retry) {
+    async function runAssistantLoop(run, retry, waitForReconnect) {
         let deliveredMessage;
         const webResults = createWebResults(createRequestId);
         run.imagePolicy ??= bindImages('main');
@@ -764,6 +772,8 @@ export function createAssistantRuntime(deps) {
         if (!nativeAnthropic) anthropicPromptCache = {};
         const adapter = createAdapter(providerConfig);
         const batchFeedback = createToolBatchFeedback();
+        const goal = createGoalReview(run);
+        run.goalReview = goal;
         const delivery = createResponseDelivery(run.deliverySettings, providerConfig);
         const pinnedMessages = delivery?.createPrelude ? recordDeliveryPrelude(delivery, run.controller.signal) : [];
         let rounds = 0;
@@ -772,6 +782,7 @@ export function createAssistantRuntime(deps) {
         let pendingContinuation = '';
         let sawToolExecution = false;
         let continuationSent = false;
+        let interrupted;
         let previousRequestSignature = '';
         let lastRequestCompactions;
 
@@ -787,23 +798,32 @@ export function createAssistantRuntime(deps) {
                 throw new Error('assistant_aborted');
             }
 
-            if (!retry.attempts) rounds += 1;
+            if (!retry.retrying) rounds += 1;
             state.currentRound = rounds;
             state.progressLabel = '生成中';
             render();
 
             let streamingAssistantMessage = null;
             let streamActive = true;
+            let planDraft = false;
             const handleStreamProgress = (snapshot = {}) => {
-                if (!streamActive || run.controller.signal.aborted) return;
+                if (!streamActive || run.controller.signal.aborted || goal.pending()) return;
+                if (snapshot.toolCalls?.some(call => call.name === PLAN_WRITE)) {
+                    planDraft = true;
+                    if (streamingAssistantMessage) {
+                        updateStreamingAssistantMessage(streamingAssistantMessage, { content: '' });
+                        scheduleStreamRender();
+                    }
+                }
                 const hasText = typeof snapshot.text === 'string';
                 const hasThoughts = Array.isArray(snapshot.thoughts);
                 if (!hasText && !hasThoughts) return;
                 if (!streamingAssistantMessage) {
+                    if (!hasVisibleText(snapshot.text) && !snapshot.thoughts?.length) return;
                     streamingAssistantMessage = createStreamingAssistantMessage(compactionPosition(state));
                 }
                 updateStreamingAssistantMessage(streamingAssistantMessage, {
-                    ...(hasText ? { content: snapshot.text } : {}),
+                    ...(hasText ? { content: planDraft ? '' : snapshot.text } : {}),
                     ...(hasThoughts ? { thoughts: snapshot.thoughts } : {}),
                 });
                 scheduleStreamRender();
@@ -812,6 +832,10 @@ export function createAssistantRuntime(deps) {
             const options = mainRequestContext(delivery, {
                 pinnedMessages,
                 unseenBatchSize,
+                onUnseenArchived() {
+                    unseenBatchSize = 0;
+                    pendingToolResponses = null;
+                },
                 finalAnswerReminderText: batchFeedback.pending || pendingContinuation,
             });
             run.requestContext = options;
@@ -898,6 +922,12 @@ export function createAssistantRuntime(deps) {
                     result = await chatWithUsage(adapter, requestTask, usage => {
                         promptCache = recordMainUsage(state, run, usage, measurement);
                     }, retry.transport);
+                    run.controller.signal.throwIfAborted();
+                    const interruption = streamInterruption(result, providerConfig);
+                    if (interruption) {
+                        if (!streamingAssistantMessage) handleStreamProgress(result);
+                        throw interruption;
+                    }
                 } catch (error) {
                     if (error?.code === 'AGENT_REQUEST_STALE') {
                         streamActive = false;
@@ -912,11 +942,40 @@ export function createAssistantRuntime(deps) {
                         dropStreamingAssistantMessage(streamingAssistantMessage);
                         streamingAssistantMessage = null;
                     }
+                    // A second failed draft cannot replace the first saved prose.
+                    if (waitForReconnect && !hasVisibleText(interrupted?.content)
+                        && (hasVisibleText(streamingAssistantMessage?.content) || streamingAssistantMessage?.thoughts?.length)) {
+                        interrupted = streamingAssistantMessage;
+                    }
+                    // Only the run's own signal cancels a request. An upstream abort
+                    // (even an AbortError) is still recoverable by the user.
+                    const reconnect = waitForReconnect && (async failure => {
+                        delete run.reconnectTail;
+                        if (streamingAssistantMessage) state.messages.pop();
+                        const start = state.messages.length;
+                        if (interrupted) {
+                            interrupted.streaming = false;
+                            interrupted.error = true;
+                            state.messages.push(interrupted);
+                        }
+                        const reason = isAbortError(failure) ? ACTIVITY_COPY.streamInterrupted : describeError(failure);
+                        const notice = prepareMessage({ role: 'notice', content: describeModelRequestFailure(reason, failure, run) });
+                        state.messages.push(notice);
+                        persistSession();
+                        if (!await waitForReconnect(run, notice)) return false;
+                        // Keep this committed tail for autosaves, out of model input.
+                        run.reconnectTail = state.messages.splice(start);
+                        run.requestHadImages = false;
+                        return true;
+                    });
                     if (!await retry.wait(error, run.controller.signal, () => {
                         dropStreamingAssistantMessage(streamingAssistantMessage);
                         streamingAssistantMessage = null;
                         run.requestHadImages = false;
-                    })) throw error;
+                    }, reconnect)) {
+                        if (reconnect) return;
+                        throw error;
+                    }
                     // A retained provider session may have consumed the failed attempt.
                     // Re-prepare from committed history, never re-execute its tools.
                     previousRequestSignature = '';
@@ -941,6 +1000,7 @@ export function createAssistantRuntime(deps) {
                         : [],
                 });
             } catch (error) {
+                delete run.reconnectTail;
                 console.error('[Assistant][ModelRequest] round:error', {
                     round: rounds,
                     provider: String(providerConfig?.provider || ''),
@@ -951,6 +1011,9 @@ export function createAssistantRuntime(deps) {
                 if (streamingAssistantMessage) {
                     finalizeStreamingAssistantMessage(streamingAssistantMessage);
                 }
+                if (interrupted && interrupted !== streamingAssistantMessage && !hasVisibleText(streamingAssistantMessage?.content)) {
+                    state.messages.push(interrupted);
+                }
                 throw error;
             }
 
@@ -958,9 +1021,15 @@ export function createAssistantRuntime(deps) {
             try {
                 resolvedToolCalls = batchFeedback.resolve(result, providerConfig);
             } finally {
+                // A thought-only stop may still lead to a follow-up request. Its
+                // autosave must not erase the last visible answer in the meantime.
+                if (resolvedToolCalls?.length || hasVisibleText(result.text)) {
+                    delete run.reconnectTail;
+                    interrupted = null;
+                }
                 // A rejected reply can still contain genuine progress, even on the final attempt.
                 if (!resolvedToolCalls) {
-                    if (hasVisibleText(result.text) || result.thoughts?.length) {
+                    if (!goal.pending() && (hasVisibleText(result.text) || result.thoughts?.length)) {
                         const progress = { content: result.text || '', thoughts: result.thoughts };
                         if (streamingAssistantMessage) finalizeStreamingAssistantMessage(streamingAssistantMessage, progress);
                         else pushMessage({ role: 'assistant', ...progress });
@@ -972,12 +1041,32 @@ export function createAssistantRuntime(deps) {
                 pendingToolResponses = null;
                 continue;
             }
+            // A premature answer is neither a chat message nor a completed tool.
+            // Replay the accepted history, not the provider session containing the discarded answer.
+            if (goal.pending() && resolvedToolCalls.every(call => call.name === TOOL_DELIVER)) {
+                pendingToolResponses = null;
+                previousRequestSignature = '';
+                pendingContinuation = goal.review();
+                continue;
+            }
+            if (handedBack(run.taskPlan) && resolvedToolCalls.some(call => !isDeliveryTool(call.name))) {
+                dropStreamingAssistantMessage(streamingAssistantMessage);
+                throw new Error(run.taskPlan.reason);
+            }
             if (resolvedToolCalls.length) {
+                // Receipt IDs may repeat across batches, never inside one batch.
+                if (new Set(resolvedToolCalls.map(call => call.id)).size !== resolvedToolCalls.length) {
+                    dropStreamingAssistantMessage(streamingAssistantMessage);
+                    throw new Error(ACTIVITY_COPY.ambiguousTools);
+                }
                 pendingToolResponses = null;
                 sawToolExecution = true;
+                const inputs = resolvedToolCalls.map(call => ({ name: call.name, ...parseToolCallArguments(call) }));
+                const batch = goal.batch(inputs);
+                const content = batch.holdText ? '' : result.text || '';
                 if (streamingAssistantMessage) {
                     finalizeStreamingAssistantMessage(streamingAssistantMessage, {
-                        content: result.text || '',
+                        content,
                         thoughts: result.thoughts,
                         toolCalls: resolvedToolCalls,
                         providerPayload: result.providerPayload,
@@ -985,7 +1074,7 @@ export function createAssistantRuntime(deps) {
                 } else {
                     pushMessage({
                         role: 'assistant',
-                        content: result.text || '',
+                        content,
                         toolCalls: resolvedToolCalls,
                         thoughts: result.thoughts,
                         providerPayload: result.providerPayload,
@@ -996,11 +1085,13 @@ export function createAssistantRuntime(deps) {
                 render();
 
                 const toolResponses = [];
-                for (const toolCall of calls) {
+                for (const [index, toolCall] of calls.entries()) {
                     if (run.controller.signal.aborted) {
                         throw new Error('assistant_aborted');
                     }
-                    const { args: parsedArguments, failure } = parseToolCallArguments(toolCall);
+                    const input = inputs[index];
+                    const parsedArguments = input.args;
+                    const failure = input.failure ?? batch.before(index);
                     state.progressLabel = '工具中';
                     advanceToolActivity(toolCall, run, 'preparing');
                     // Only the adapter knows how this batch arrived; call arguments and replay payloads cannot prove provenance.
@@ -1029,6 +1120,7 @@ export function createAssistantRuntime(deps) {
                     } else {
                         pushMessage(receipt(toolResult));
                     }
+                    batch.recorded(input, toolResult);
                     toolResponses.push({
                         id: toolCall.id,
                         name: toolCall.name,
@@ -1045,7 +1137,10 @@ export function createAssistantRuntime(deps) {
                     return;
                 }
                 unseenBatchSize = 1 + toolResponses.length;
-                if (adapter?.supportsSessionToolLoop) {
+                if (batch.deferred && goal.pending()) {
+                    previousRequestSignature = '';
+                    pendingContinuation = goal.review();
+                } else if (adapter?.supportsSessionToolLoop) {
                     pendingToolResponses = toolResponses;
                 }
                 continue;
@@ -1069,6 +1164,8 @@ export function createAssistantRuntime(deps) {
                 }
                 const notice = result.truncated ? ACTIVITY_COPY.outputLimit
                     : sawToolExecution ? ACTIVITY_COPY.noFinalAnswer : ACTIVITY_COPY.noAnswer;
+                delete run.reconnectTail;
+                if (interrupted) state.messages.push(interrupted);
                 settleAssistantRunFailure({ messages: state.messages, notice, pushMessage, persistSession });
             } else if (streamingAssistantMessage) {
                 finalizeStreamingAssistantMessage(streamingAssistantMessage, {
@@ -1110,17 +1207,26 @@ export function createAssistantRuntime(deps) {
         getToolActivity,
         resetCompactionState,
         compactionThreshold,
+        requestInputLimit,
         updateDisplayContextStats,
         pushMessage,
         cancelActiveRun,
         toProviderMessages,
         getActiveContextMessages,
-        async runAssistantLoop(run) {
+        async runAssistantLoop(run, waitForReconnect) {
             const retry = createRequestRetry(run);
-            try { return await runAssistantLoop(run, retry); }
+            try { return await runAssistantLoop(run, retry, waitForReconnect); }
             finally {
+                // A terminal error outside the transport (e.g. a rejected tool
+                // correction) gets its own notice, but keeps the original prose.
+                if (run.reconnectTail) {
+                    const [partial] = run.reconnectTail;
+                    if (partial.role === 'assistant') state.messages.push(partial);
+                    delete run.reconnectTail;
+                }
                 retry.reset();
                 run.imagePolicy?.release?.();
+                delete run.goalReview;
                 delete run.imagePolicy;
                 delete run.screenshots;
                 delete run.providerConfig;

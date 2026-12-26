@@ -1,11 +1,11 @@
-import { messageImages } from '../../shared/image-tools.js';
 import { createImageResultGallery } from './image-results.js';
 import { deliveredText, deliveryPreludeLengthAt } from '../../plugins/delivery/history.js';
+import { isDeliveryTool } from '../../plugins/delivery/protocol.js';
 import { DELIVERY_COPY } from '../../plugins/delivery/copy.js';
 import { isTimelineCompaction } from '../state/compaction-history.js';
 import { compactionRow } from './compaction-row.js';
 import { buildMarkdownFragment } from '../../../agent-core/ui/message-markdown.js';
-import { createToolActivityProjection, isToolProcessStep } from './tool-activity.js';
+import { createToolActivityProjection, isToolProcessStep, toolReceipt } from './tool-activity.js';
 import { createToolProcess } from './tool-process.js';
 import { createMessageActions, MESSAGE_ACTION_COPY } from './message-actions.js';
 import { getMessageActions } from '../state/message-actions.js';
@@ -68,6 +68,7 @@ export function createChatUi(deps) {
         renderAttachmentGallery,
         isImageInputEnabled = () => true,
         onLocalPathClick,
+        addToGallery,
     } = deps;
 
     let chatScrollTicking = false;
@@ -81,8 +82,9 @@ export function createChatUi(deps) {
     };
     const projectTools = createToolActivityProjection(getToolActivity, getToolActions);
     const processViews = new WeakMap();
+    let shownApproval;
     const thoughtViews = new WeakMap();
-    const appendMessageActions = createMessageActions(state);
+    const appendMessageActions = createMessageActions();
 
     function buildTextSignature(text) {
         const value = String(text || '');
@@ -95,15 +97,6 @@ export function createChatUi(deps) {
     }
 
     function getRenderableMessageSignature(message, messageIndex = -1) {
-        const feedbackKeyPrefix = Number.isInteger(messageIndex) && messageIndex >= 0
-            ? `:${messageIndex}`
-            : '';
-        const actionFeedback = feedbackKeyPrefix
-            ? Object.fromEntries(
-                Object.entries(state.messageActionFeedback || {})
-                    .filter(([key]) => key.endsWith(feedbackKeyPrefix)),
-            )
-            : {};
         return JSON.stringify({
             role: message.role,
             content: buildTextSignature(message.content),
@@ -119,7 +112,6 @@ export function createChatUi(deps) {
                 ? {
                     editing: state.editingMessageIndex === messageIndex,
                     actions: getMessageActions(state.messages, messageIndex),
-                    actionFeedback,
                 }
                 : undefined,
         });
@@ -147,22 +139,26 @@ export function createChatUi(deps) {
         if (view.summary.textContent !== title) view.summary.textContent = title;
         if (view.thoughts === message.thoughts) return view.details;
 
-        const blocks = message.thoughts.map(item => {
-            const block = document.createElement('div');
-            block.className = 'xb-assistant-thought-block';
-
-            const label = document.createElement('div');
-            label.className = 'xb-assistant-thought-label';
-            label.textContent = item.label;
-
-            const pre = document.createElement('pre');
-            pre.className = 'xb-assistant-content xb-assistant-thought-content';
-            pre.textContent = item.text;
-
-            block.append(label, pre);
-            return block;
+        message.thoughts.forEach((item, index) => {
+            let block = view.body.children[index];
+            if (!block) {
+                block = document.createElement('div');
+                block.className = 'xb-assistant-thought-block';
+                const label = document.createElement('div');
+                label.className = 'xb-assistant-thought-label';
+                const pre = document.createElement('pre');
+                pre.className = 'xb-assistant-content xb-assistant-thought-content';
+                block.append(label, pre);
+                view.body.append(block);
+            }
+            if (block.firstElementChild.textContent !== item.label) block.firstElementChild.textContent = item.label;
+            const pre = block.lastElementChild;
+            const previous = view.thoughts?.[index]?.text;
+            if (previous === item.text) return;
+            if (previous && item.text.startsWith(previous)) pre.firstChild.appendData(item.text.slice(previous.length));
+            else pre.textContent = item.text;
         });
-        view.body.replaceChildren(...blocks);
+        while (view.body.children.length > message.thoughts.length) view.body.lastElementChild.remove();
         view.thoughts = message.thoughts;
         return view.details;
     }
@@ -319,7 +315,7 @@ export function createChatUi(deps) {
         if (Array.isArray(message.attachments) && message.attachments.length) {
             const gallery = document.createElement('div');
             gallery.className = 'xb-assistant-attachment-gallery';
-            renderAttachmentGallery(gallery, message.attachments, { compact: true });
+            renderAttachmentGallery(gallery, message.attachments);
             bubble.appendChild(gallery);
         }
 
@@ -352,7 +348,8 @@ export function createChatUi(deps) {
 
     function createNoticeUnit(message) {
         const disabled = Boolean(state.isBusy || state.isPreparingRun || state.isClearingConversation || state.isClosingAssistant);
-        return { key: message, signature: disabled, build() {
+        const reconnect = state.reconnect?.notice === message;
+        return { key: message, signature: `${reconnect}:${disabled}`, build() {
             const row = document.createElement('div');
             row.className = 'xb-assistant-run-notice';
             const reason = document.createElement('span');
@@ -367,18 +364,18 @@ export function createChatUi(deps) {
                 reason.setAttribute('role', 'status');
                 row.append(reason);
             }
+            if (!reconnect) return row;
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'xb-assistant-continue';
-            button.textContent = ACTIVITY_COPY.continueLabel;
-            button.title = ACTIVITY_COPY.continueMessage;
+            button.textContent = ACTIVITY_COPY.reconnect;
             button.disabled = disabled;
             row.append(button);
             return row;
         } };
     }
 
-    function createProcessUnit(messages, running) {
+    function createProcessUnit(messages) {
         const key = messages[0];
         let view = processViews.get(key);
         if (!view) {
@@ -394,14 +391,14 @@ export function createChatUi(deps) {
             });
             processViews.set(key, view);
         }
-        return { key: view, build: () => view.node, update: () => view.update(messages, running) };
+        return { key: view, build: () => view.node, update: () => view.update(messages) };
     }
 
     function createImageResultUnit(message, images) {
         const current = new Map((state.localSources || []).flatMap(source => source.files || []).filter(file => file.kind === 'image').map(file => [file.blobId, file]));
         images = images.map(file => current.has(file.blobId) ? { ...file, ...current.get(file.blobId) } : { ...file, unavailable: true });
         const unit = { key: message, signature: JSON.stringify(images), build: () => {
-            const view = createImageResultGallery(images, { open: onLocalPathClick });
+            const view = createImageResultGallery(images, { open: onLocalPathClick, addToGallery });
             unit.dispose = view.dispose;
             return view.node;
         } };
@@ -434,10 +431,19 @@ export function createChatUi(deps) {
             }
             let processEnd = lastTool + 1;
             while (processEnd < end && state.messages[processEnd].role === 'tool') processEnd++;
+            // Until the batch ends, prose can still be a preamble to another tool.
+            // Keep it at the existing anchor and promote only a confirmed reply.
+            if (firstTool >= 0 && state.isBusy && end === state.messages.length) {
+                while (processEnd < end) {
+                    const draft = state.messages[processEnd];
+                    if (!isToolProcessStep(draft) || draft.attachments?.length || draft.error
+                        || (!draft.streaming && !isAssistantWithoutReply(draft))) break;
+                    processEnd++;
+                }
+            }
             for (let index = start; index < end; index++) {
                 if (index === firstTool) {
-                    units.push(createProcessUnit(state.messages.slice(firstTool, processEnd),
-                        !!state.isBusy && end === state.messages.length));
+                    units.push(createProcessUnit(state.messages.slice(firstTool, processEnd)));
                 }
                 const message = state.messages[index];
                 if (message.role === 'notice') {
@@ -446,8 +452,10 @@ export function createChatUi(deps) {
                 }
                 const noReply = isAssistantWithoutReply(message);
                 if (noReply && !message.thoughts?.length && !message.attachments?.length) continue;
-                const images = messageImages(message);
-                if (images.length) units.push(createImageResultUnit(message, images));
+                if (message.role === 'tool' && !isDeliveryTool(message.toolName)) {
+                    const { images } = toolReceipt(message);
+                    if (images.length) units.push(createImageResultUnit(message, images));
+                }
                 const body = deliveredText(state.messages, index);
                 if (body !== undefined) {
                     units.push(createMessageRenderUnit(message, index, body));
@@ -575,7 +583,7 @@ export function createChatUi(deps) {
             units: nextUnits,
         };
 
-        if (!state.autoScroll) container.scrollTop = previousScrollTop;
+        if (!state.autoScroll && container.scrollTop !== previousScrollTop) container.scrollTop = previousScrollTop;
     }
 
     function revealOlderMessages(container) {
@@ -593,6 +601,8 @@ export function createChatUi(deps) {
 
     function renderApprovalPanel(container) {
         if (!container) return;
+        if (shownApproval === state.pendingApproval && (!shownApproval || container.firstElementChild)) return;
+        shownApproval = state.pendingApproval;
         container.innerHTML = '';
         const nextApproval = buildApprovalPanel(state.pendingApproval);
         if (nextApproval) {
@@ -695,7 +705,8 @@ export function createChatUi(deps) {
             // A render can run after the browser moved the chat but before its scroll event.
             pauseIfChatMovedUp(container);
             if (state.autoScroll && container.isConnected) {
-                container.scrollTop = container.scrollHeight;
+                const bottom = Math.max(0, container.scrollHeight - container.clientHeight);
+                if (container.scrollTop !== bottom) container.scrollTop = bottom;
                 lastChatScrollTop = container.scrollTop;
             }
         });

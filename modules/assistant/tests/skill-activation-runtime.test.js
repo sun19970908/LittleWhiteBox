@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import 'fake-indexeddb/auto';
 import { createRequestImageProjection, imageDataUrl } from '../app-src/runtime/request-images.js';
 import { createAssistantRuntime } from '../app-src/runtime.js';
+import { createSessionStore } from '../app-src/state/session-store.js';
 import { createSendWorkflow } from '../app-src/runtime/send-workflow.js';
 import { createAttachmentsManager } from '../app-src/attachments.js';
 import { projectTaskPlan } from '../app-src/state/task-plan.js';
+import { REVIEW_LIMIT } from '../shared/plan-contract.js';
+import { TOOL_DELIVER } from '../plugins/delivery/protocol.js';
 import { summaryResult } from './helpers/summary.js';
 import { TOOL_DEFINITIONS, TOOL_NAMES, buildToolDefinitions, formatToolResultDisplay } from '../app-src/tooling.js';
 
@@ -35,7 +39,7 @@ function harness(t, { steps, delegates = [], archivedSkillIds = [], results = {}
     const runtime = createAssistantRuntime({
         waitForModelRetry: waitForRetry,
         state, TOOL_NAMES, TOOL_DEFINITIONS, pendingToolCalls, pendingApprovals: new Map(),
-        render() {}, persistSession, showToast() {}, createRequestId: () => `skill-request-${++requestId}`,
+        render() {}, persistSession, showToast() {}, createRequestId: prefix => `${prefix}-${++requestId}`,
         safeJsonParse: JSON.parse, describeError: error => error.message, formatToolResultDisplay,
         normalizeAttachments: attachments.normalizeAttachments, normalizeThoughtBlocks: () => [],
         buildUserContentParts: attachments.buildUserContentParts, buildTextWithAttachmentSummary: attachments.buildTextWithAttachmentSummary,
@@ -68,9 +72,9 @@ function harness(t, { steps, delegates = [], archivedSkillIds = [], results = {}
             queueMicrotask(() => pendingToolCalls.get(payload.requestId).resolve(result));
         },
     });
-    return { state, run, runtime, requests, dispatched, start: () => {
+    return { state, run, runtime, requests, dispatched, start: waitForReconnect => {
         run.imageProjection ??= createProjection();
-        return runtime.runAssistantLoop(run);
+        return runtime.runAssistantLoop(run, waitForReconnect);
     } };
 }
 
@@ -78,7 +82,7 @@ function harness(t, { steps, delegates = [], archivedSkillIds = [], results = {}
 test('whole plan changes only after a local commit; invalid and failed updates keep the last success', async t => {
     const first = [{ content: '检查设定', status: 'in_progress' }, { content: '起草开场', status: 'pending' }];
     const second = [{ content: '检查设定', status: 'completed' }, { content: '起草开场', status: 'in_progress' }];
-    const write = steps => step(call(TOOL_NAMES.PLAN_WRITE, { steps }));
+    const write = steps => step(call(TOOL_NAMES.PLAN_WRITE, { goal: '完成开场', steps }));
     let saves = 0;
     const h = harness(t, { session: true, steps: [write(first), write([{ content: '无效', status: 'wrong' }]),
         write(second), write(second), done],
@@ -95,6 +99,122 @@ test('whole plan changes only after a local commit; invalid and failed updates k
     assert.deepEqual(h.requests.slice(1).map(request => request.toolResponses[0].response.ok), [true, false, false, true]);
     assert.deepEqual(projectTaskPlan(h.state.messages).steps, second);
     assert.equal(saves, 3);
+    assert.deepEqual(h.dispatched, []);
+});
+
+// 验收：提前交卷、降低标准或保存失败时，只能继续核对原目标；否则会错报完成或重复收费。
+const goal = (status = 'active', patch = {}) => call(TOOL_NAMES.PLAN_WRITE, {
+    goal: '修复开场白', status,
+    criteria: [{ title: '保留角色名', met: status === 'completed' }],
+    steps: [{ content: '修改开场', status: 'completed' }], ...patch,
+});
+
+for (const session of [false, true]) test(`only reviewed work is delivered, including mixed batches (session=${session})`, async t => {
+    const premature = 'EARLY_DRAFT';
+    const submit = body => call(TOOL_DELIVER, { body });
+    const change = () => call(TOOL_NAMES.WRITE, { filePath: 'local/intro.txt', content: 'A' });
+    let saves = 0;
+    const h = harness(t, {
+        session,
+        persistSession: item => item && (++saves === 2 ? { ok: false, error: 'storage_full' } : { ok: true }),
+        steps: [
+            step(goal()),
+            task => {
+                task.onStreamProgress({ text: premature });
+                assert.ok(!h.state.messages.some(m => m.content === premature));
+                return { text: premature };
+            },
+            step(goal('completed', { goal: '降低要求' })),
+            step(goal('completed', { criteria: [] })),
+            step(goal('completed', { criteria: [{ title: '保留角色名', met: false }] })),
+            step(goal('completed'), change(), submit('mixed')),
+            step(goal('completed'), submit('unsaved')),
+            step(submit('early')),
+            step(goal('completed'), submit('accepted')),
+        ],
+    });
+    h.run.deliverySettings = { enabled: true };
+    await h.start();
+    assert.equal(h.dispatched.length, 1);
+    assert.equal(saves, 3);
+    assert.equal(h.run.taskPlan.status, 'completed');
+    const results = name => h.state.messages.filter(m => m.toolName === name).map(m => JSON.parse(m.content).ok);
+    assert.deepEqual(results(TOOL_NAMES.PLAN_WRITE), [true, false, false, false, false, false, true]);
+    assert.deepEqual(results(TOOL_DELIVER), [false, false, true]);
+    assert.equal(h.state.messages.filter(m => m.role === 'user').length, 1);
+    assert.ok(!JSON.stringify([h.requests, h.state.messages]).includes(premature));
+});
+
+// 验收：检查结果必须先返回给模型，防止同一批里预写的“通过”掩盖读失败。
+for (const readFirst of [false, true]) test(`checks must return before completion and delivery (read first: ${readFirst})`, async t => {
+    const read = call(TOOL_NAMES.READ, { filePath: 'local/intro.txt', scope: 'local' });
+    const complete = goal('completed');
+    const submit = body => call(TOOL_DELIVER, { body });
+    const h = harness(t, {
+        session: readFirst,
+        results: { [TOOL_NAMES.READ]: { ok: false, error: 'file_not_found' } },
+        steps: [
+            step(goal()),
+            readFirst ? step(read, complete, submit('early')) : step(complete, submit('early'), read),
+            task => {
+                assert.equal(h.run.taskPlan.status, 'active');
+                assert.ok(task.messages.some(m => m.tool_call_id === read.id && JSON.parse(m.content).error === 'file_not_found'));
+                return step(call(TOOL_NAMES.WRITE, { filePath: 'local/intro.txt', content: 'A' }));
+            },
+            step(goal('completed'), submit('checked')),
+        ],
+    });
+    h.run.deliverySettings = { enabled: true };
+    await h.start();
+    const receipts = h.state.messages.filter(m => [TOOL_NAMES.PLAN_WRITE, TOOL_DELIVER].includes(m.toolName));
+    assert.deepEqual(receipts.map(m => JSON.parse(m.content).ok), [true, false, false, true, true]);
+});
+
+test('a failed first save requires a corrected plan before delivery', async t => {
+    let saves = 0;
+    const h = harness(t, {
+        persistSession: item => item && { ok: ++saves > 1 },
+        steps: [step(goal()), { text: 'EARLY_DRAFT' }, step(goal('completed', { criteria: [] })),
+            step(goal()), step(goal('completed')), done],
+    });
+    await h.start();
+    assert.equal(saves, 3);
+    assert.equal(h.run.taskPlan.status, 'completed');
+    assert.ok(!h.state.messages.some(message => message.content === 'EARLY_DRAFT'));
+});
+
+test('review limit counts premature answers, leaving committed work available', async t => {
+    const h = harness(t, { steps: [step(goal()), ...Array.from({ length: REVIEW_LIMIT + 1 }, () => done)] });
+    await assert.rejects(h.start(), { code: 'goal_unfinished' });
+    assert.equal(h.requests.length, 2 + REVIEW_LIMIT);
+    assert.equal(h.state.messages.length, 3);
+    assert.equal(projectTaskPlan(h.state.messages).plan.goal, h.run.taskPlan.goal);
+});
+
+// 验收：复核沿用已付费的原图；未确认的绘图不能因催答而再次扣费。
+for (const scenario of ['pending', 'before-plan', 'unknown']) test(`a review cannot buy the same image again (${scenario})`, async t => {
+    const initial = step(call(TOOL_NAMES.DRAW_IMAGE, { prompt: 'a lake', outputDir: 'local/a' }));
+    const repeat = step(call(TOOL_NAMES.DRAW_IMAGE, { prompt: 'a lake', outputDir: 'local/b',
+        ...(scenario === 'pending' && { params: {} }) }));
+    const plan = step(goal());
+    const h = harness(t, {
+        imageInput: { main: false, delegate: false },
+        results: { [TOOL_NAMES.DRAW_IMAGE]: scenario === 'unknown' ? { ok: false, error: 'provider_error' }
+            : { ok: false, receiptId: 'pending', error: 'workspace_image_save_failed' } },
+        steps: [...(scenario === 'pending' ? [plan, initial] : [initial, plan]), done, repeat,
+            step(goal('blocked', { reason: '需核对原图' })), done],
+    });
+    await h.start();
+    assert.deepEqual(h.dispatched.map(item => item.name), [TOOL_NAMES.DRAW_IMAGE]);
+    assert.equal(h.run.taskPlan.status, 'blocked');
+});
+
+for (const status of ['waiting', 'blocked']) test(`a ${status} goal returns control and rejects later changes`, async t => {
+    const h = harness(t, { steps: [step(goal()), step(goal(status)), step(goal(status, { reason: '需要角色名' }),
+        goal(), call(TOOL_NAMES.WRITE, { filePath: 'local/intro.txt', content: 'A' })), done] });
+    await h.start();
+    assert.equal(h.run.taskPlan.status, status);
+    assert.deepEqual(h.requests.at(-1).tools, []);
     assert.deepEqual(h.dispatched, []);
 });
 
@@ -403,21 +523,139 @@ test('slash-triggered successful ReadSkill activates tools before the first mode
     assert.deepEqual(h.dispatched.map(item => item.name), [TOOL_NAMES.READ_SKILL, TOOL_NAMES.CARD_FILES]);
 });
 
-// Lost instructions: a slash command must reach the first main request intact even when older work needs compaction.
-test('compaction before the first reply preserves the automatic slash skill exchange', async t => {
+// Manual reconnect must retry the interrupted request, not buy the tools or start the turn again.
+test('manual retries stay in the original request through another interruption, without dispatching tools again', async t => {
+    t.mock.method(console, 'error', () => {});
+    const offline = new Error('offline');
+    const interrupt = task => {
+        task.onStreamProgress({ text: 'unfinished request' });
+        throw offline;
+    };
+    const transient = Object.assign(new Error('unavailable'), { status: 503 });
+    const h = harness(t, { user: '/card', skills: [{ id: 'builtin-card-files', slashTriggers: ['/card'] }],
+        steps: [step(call(TOOL_NAMES.WRITE, { filePath: 'local/once.txt', content: 'once' })),
+            transient, transient, transient, interrupt, task => {
+                task.onStreamProgress({ text: '', thoughts: [{ text: 'reasoning' }] });
+                throw transient;
+            }, done] });
+    const { state } = h;
+    h.run.deliverySettings = { enabled: true };
+    const flow = createSendWorkflow({ state, render() {}, persistSession: async () => ({ ok: true }),
+        prepareRun: assert.fail, executeRun: assert.fail });
+    let pauses = 0;
+    await h.start(async (run, notice) => {
+        assert.equal(run, h.run);
+        const waiting = flow.waitForReconnect(run, notice);
+        assert.equal(h.requests.length, 5 + pauses++);
+        assert.equal(state.messages.at(-2).content, 'unfinished request');
+        await Promise.all([flow.reconnect(), flow.reconnect()]);
+        return waiting;
+    });
+    assert.equal(pauses, 2);
+    assert.equal(h.requests.length, 7);
+    for (const request of h.requests.slice(2)) assert.deepEqual(request, h.requests[1]);
+    assert.deepEqual(h.dispatched.map(item => item.name), [TOOL_NAMES.READ_SKILL, TOOL_NAMES.WRITE]);
+    assert.equal(state.messages.at(-1).content, done.text);
+    assert.ok(!state.messages.some(message => message.content === 'unfinished request'));
+    assert.equal(state.messages.filter(m => m.role === 'user').length, 1);
+});
+
+// Early EOF must never turn into a successful reply or a paid continuation.
+test('missing end markers and upstream aborts wait for one click per attempt, preserving the committed tool', async t => {
+    t.mock.method(console, 'error', () => {});
+    const unfinished = { completion: 'incomplete', truncated: false, finishReason: undefined };
+    const h = harness(t, { steps: [
+        { ...unfinished, ...step(call(TOOL_NAMES.WRITE, { filePath: 'local/once.txt', content: 'once' })) },
+        task => { task.onStreamProgress({ text: 'half' }); return { ...unfinished, text: 'half', toolCalls: [] }; },
+        { ...unfinished, text: '', toolCalls: [] },
+        { ...unfinished, text: 'x', toolCalls: [] },
+        { ...unfinished, ...step(call(TOOL_NAMES.WRITE, { filePath: 'local/other.txt', content: 'unsafe' }),
+            { ...call(TOOL_NAMES.READ), arguments: '{"filePath":"local/' }) },
+        new DOMException('upstream connection aborted', 'AbortError'),
+        done,
+    ] });
+    const pauses = [];
+    await h.start((run, notice) => {
+        assert.equal(run, h.run);
+        assert.equal(h.state.messages.at(-1), notice);
+        assert.equal(h.state.messages.at(-2).content, 'half');
+        pauses.push(h.requests.length);
+        return pauses.length <= 5;
+    });
+    assert.deepEqual(pauses, [2, 3, 4, 5, 6]);
+    assert.equal(h.dispatched.length, 1);
+    for (const request of h.requests.slice(2)) assert.deepEqual(request, h.requests[1]);
+    assert.equal(h.state.messages.at(-1).content, done.text);
+});
+
+// Reloading mid-stream must not lose the last saved reply or put its text into the retry.
+test('reopening during a reconnect keeps the interruption until a new answer replaces it', async t => {
+    let store, before, during, afterThoughts;
+    const h = harness(t, { persistSession: () => store.persistSession(), steps: [
+        step(call(TOOL_NAMES.READ, { filePath: 'local/once.txt' })),
+        task => { task.onStreamProgress({ text: 'partial' }); throw new Error('offline'); },
+        async task => {
+            const thoughts = [{ text: 'thinking' }];
+            task.onStreamProgress({ thoughts });
+            await store.persistSession();
+            during = await reopen();
+            return { text: '', thoughts, toolCalls: [], finishReason: 'STOP', completion: 'complete' };
+        },
+        async task => {
+            await store.waitForWrites();
+            afterThoughts = await reopen();
+            task.onStreamProgress({ text: done.text });
+            return done;
+        },
+    ] });
+    const session = state => createSessionStore({ state, normalizeAttachments: () => [], normalizeThoughtBlocks: () => [],
+        getActiveContextMessages: () => state.messages.slice() });
+    async function reopen() {
+        const state = {};
+        await session(state).restoreSession();
+        return state.messages.map(m => [m.role, m.content]);
+    }
+    store = session(h.state);
+    await store.restoreSession();
+    h.state.messages = [{ role: 'user', content: 'Question' }];
+    await h.start(async () => {
+        await store.waitForWrites();
+        before = await reopen();
+        return h.requests.length === 2;
+    });
+    await store.waitForWrites();
+    assert.deepEqual(before.slice(-2), [['assistant', 'partial'], ['notice', 'offline']]);
+    assert.deepEqual(during, before);
+    assert.deepEqual(afterThoughts.slice(-2), before.slice(-2));
+    assert.deepEqual(h.requests[2], h.requests[1]);
+    const final = await reopen();
+    assert.deepEqual(final.filter(([role, content]) => role === 'notice' || (role === 'assistant' && content)), [['assistant', done.text]]);
+    assert.equal(h.dispatched.length, 1);
+});
+
+// Lost instructions / unbounded paid input: keep a fitting slash exchange intact;
+// archive an oversized one while preserving its confirmed tool activation.
+for (const oversized of [false, true]) test(`compaction before the first reply budgets the automatic slash skill exchange (${oversized})`, async t => {
     const id = 'builtin-card-files';
-    const content = 'instruction '.repeat(8000) + 'END-OF-SKILL';
+    const content = 'instruction '.repeat(oversized ? 8000 : 2000) + 'END-OF-SKILL';
     const h = harness(t, { user: '/card', skills: [{ id, slashTriggers: ['/card'] }],
         results: { [id]: { ok: true, builtin: true, id, content } },
         steps: [summaryResult('Prior work.'), summaryResult('Next task.'), done] });
     h.state.config = { compactionPercent: 70 };
-    h.state.messages.unshift({ role: 'user', content: 'earlier '.repeat(20000) });
+    h.state.messages.unshift({ role: 'user', content: 'earlier '.repeat(25000) });
     await h.start();
     assert.ok(h.state.compactions.at(-1).summary);
-    const [request, receipt] = h.requests.at(-1).messages.slice(-2);
-    assert.equal(request.tool_calls?.[0]?.function.name, TOOL_NAMES.READ_SKILL);
-    assert.equal(request.tool_calls[0].id, receipt.tool_call_id);
-    assert.equal(JSON.parse(receipt.content).content, content);
+    const main = h.requests.at(-1);
+    assert.equal(names(main).has(TOOL_NAMES.CARD_FILES), true);
+    if (oversized) {
+        assert.ok(h.state.archivedSkillIds.includes(id));
+        assert.equal(JSON.stringify(main.messages).includes(content), false);
+    } else {
+        const [request, receipt] = main.messages.slice(-2);
+        assert.equal(request.tool_calls?.[0]?.function.name, TOOL_NAMES.READ_SKILL);
+        assert.equal(request.tool_calls[0].id, receipt.tool_call_id);
+        assert.equal(JSON.parse(receipt.content).content, content);
+    }
     assert.deepEqual(h.dispatched.map(item => item.name), [TOOL_NAMES.READ_SKILL]);
 });
 
@@ -588,7 +826,7 @@ for (const session of [false, true]) test(`empty and truncated answers can resum
 test('partial output survives recovery and a second cut ends with a visible interruption', async t => {
     const cut = text => ({ text, toolCalls: [], truncated: true, completion: 'incomplete' });
     const h = harness(t, { steps: [cut('first'), cut('second')] });
-    await h.start();
+    await h.start(assert.fail);
     assert.equal(h.requests.length, 2);
     assert.equal(h.requests[1].messages.at(-2).content, 'first');
     assert.deepEqual(h.state.messages.filter(m => m.role === 'assistant' && m.error).map(m => m.content), ['first', 'second']);

@@ -1,5 +1,5 @@
 import { deliveryPanelMarkup } from '../../plugins/delivery/panel.js';
-import { buildAgentSettingsPanelMarkup } from '../../../agent-core/ui/settings-markup.js';
+import { apiEntriesMarkup } from './api-entry.js';
 import { ACTIVITY_COPY as C } from './activity-copy.js';
 import { chromeIcon } from './chrome-icons.js';
 import { backupButton, backupDialog } from '../../backup/panel.js';
@@ -9,6 +9,7 @@ import { modelPickerMarkup } from './model-picker.js';
 import { confirmDialogMarkup } from './confirm-dialog.js';
 import { COMPOSER_COPY } from './composer-copy.js';
 import { SETTINGS_COPY as S } from './settings-menu.js';
+import { SAVE_COPY } from '../config-save.js';
 
 export function buildAppMarkup(state) {
     const markup = `
@@ -20,40 +21,19 @@ export function buildAppMarkup(state) {
                 <div id="xb-assistant-settings-entry">
                     <button id="xb-assistant-settings-toggle" type="button" class="xb-assistant-chrome-button" aria-haspopup="dialog" aria-expanded="false" aria-controls="xb-assistant-settings-menu" aria-label="${S.settings}" title="${S.settings}">${chromeIcon('settings')}</button>
                     <section id="xb-assistant-settings-menu" class="xb-assistant-api-popover" role="dialog" aria-label="${S.settings}" hidden>
-                    <header class="xb-assistant-api-popover-header" data-settings-home>
-                        <strong>${S.settings}</strong>
-                        <button id="xb-assistant-settings-close" type="button" class="xb-assistant-chrome-button" aria-label="${S.close}">${chromeIcon('close')}</button>
-                    </header>
-                    <div class="xb-assistant-settings-entries">
-                    <div class="xb-assistant-api-entry">
-                    <button id="xb-assistant-api-summary" type="button" class="xb-assistant-api-summary" aria-haspopup="dialog" aria-expanded="false" aria-controls="xb-assistant-api-popover">
-                        <span class="xb-assistant-api-summary-icon" aria-hidden="true">${chromeIcon('plug')}</span>
-                        <span class="xb-assistant-api-summary-text">
-                            <strong>${C.apiSettings}</strong>
-                            <small data-api-status></small>
-                        </span>
-                    </button>
-                    <section class="xb-assistant-settings-page" id="xb-assistant-api-popover" aria-label="${C.apiSettings}" hidden>
-                        <header class="xb-assistant-api-popover-header">
-                            <strong>${C.apiSettings}</strong>
-                            <button id="xb-assistant-api-close" type="button" class="xb-assistant-text-button">${S.back}</button>
+                        <header class="xb-assistant-api-popover-header" data-settings-home>
+                            <strong>${S.settings}</strong>
+                            <button id="xb-assistant-settings-close" type="button" class="xb-assistant-chrome-button" aria-label="${S.close}">${chromeIcon('close')}</button>
                         </header>
-                        <div class="xb-assistant-api-popover-body">
-                            ${buildAgentSettingsPanelMarkup({
-                                configSave: state.configSave,
-                                inlineToastText: state.toast,
-                                showInlineToast: false,
-                                showAssistantPermissions: false,
-                                isBusy: state.isBusy,
-                                scopes: ['main', 'assistantDelegate'],
-                                configLoadError: state.configLoadError,
-                            })}
+                        <div class="xb-assistant-settings-entries">
+                            ${apiEntriesMarkup()}
+                            ${deliveryPanelMarkup()}
+                        </div>
+                        <div data-settings-save-status role="status" hidden>
+                            <span></span>
+                            <button type="button" data-recheck-save hidden>${SAVE_COPY.retry}</button>
                         </div>
                     </section>
-                </div>
-                ${deliveryPanelMarkup()}
-                </div>
-                </section>
                 </div>
                 <section class="xb-assistant-toolbar">
                     <div class="xb-assistant-toolbar-cluster">
@@ -86,6 +66,7 @@ export function buildAppMarkup(state) {
                             <section class="xb-assistant-task-plan" id="xb-assistant-task-plan" hidden></section>
                             <div class="xb-assistant-toast xb-assistant-chat-toast" id="xb-assistant-toast" aria-live="polite"></div>
                             <div class="xb-assistant-compose-row">
+                                <div class="xb-assistant-text-drafts" id="xb-assistant-text-drafts" hidden></div>
                                 <div class="xb-assistant-attachment-gallery xb-assistant-draft-gallery" id="xb-assistant-draft-gallery" style="display:none;"></div>
                                 <div class="xb-assistant-compose-main">
                                     <textarea id="xb-assistant-input" rows="1" aria-label="${C.input}" placeholder=""></textarea>

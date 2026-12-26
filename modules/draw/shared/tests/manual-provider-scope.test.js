@@ -6,6 +6,12 @@ import { fixture } from './helpers/draw-journey.js';
 // - NAI auto-queue OFF blocks only NAI; switching providers cannot carry that restriction.
 // - NAI auto-queue ON submits each new reply once, including duplicate host events.
 test('NAI manual queue stays provider-scoped across switches and duplicate receive events', async t => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => null, setItem() {}, removeItem() {} } });
+    t.after(() => {
+        if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
+        else delete globalThis.localStorage;
+    });
     const h = await fixture(['start']);
     t.after(() => h.stop());
     const submitted = [];
