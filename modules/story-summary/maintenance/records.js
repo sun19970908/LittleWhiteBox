@@ -5,7 +5,8 @@ import { DREAM_EVENT_SOURCE_KEY } from '../dream/event-source.js';
 // A foreground reply can bind a dream to an event without changing the story.
 export function maintenanceContent(collection, value) {
     if (collection !== 'events' || !value || !Object.hasOwn(value, DREAM_EVENT_SOURCE_KEY)) return value;
-    const { [DREAM_EVENT_SOURCE_KEY]: _dream, ...content } = value;
+    const content = { ...value };
+    delete content[DREAM_EVENT_SOURCE_KEY];
     return content;
 }
 
