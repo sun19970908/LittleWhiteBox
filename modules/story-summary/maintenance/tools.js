@@ -2,6 +2,7 @@ import { MEMORY_PAGE_SIZE, MEMORY_PAGE_CHARS } from './limits.js';
 import { SOURCE_PAGE_CHARS } from './evidence.js';
 import { EVENT_MEMORY_ROLES } from '../data/events.js';
 import { RELATION_TRENDS } from '../data/fact-predicates.js';
+import { KEYWORD_WEIGHTS } from '../data/keywords.js';
 import { MEMORY_COLLECTIONS } from './domain.js';
 import { ARC_PROGRESS_MAX } from '../generate/arc-progress.js';
 import { SUMMARY_DIAGNOSTIC_LIMIT, SUMMARY_DIAGNOSTIC_REASON_CHARS } from '../summary-diagnostics.js';
@@ -50,7 +51,7 @@ const fields = {
         progress: { type: 'integer', minimum: 0, maximum: ARC_PROGRESS_MAX, description: 'Arc completion, same scale as summary generation.' },
         moments: { ...strings, description: 'Complete ordered list of supported key moments, including earlier moments.' },
     },
-    keywords: { text: { ...string, description: 'Story-wide keyword.' }, weight: { type: 'string', enum: ['核心', '重要', '一般'] } },
+    keywords: { text: { ...string, description: 'Story-wide keyword.' }, weight: { type: 'string', enum: KEYWORD_WEIGHTS } },
     characterAliases: {
         from: { ...string, description: 'One alternate written name.' }, to: { ...string, description: 'Established main name of the same person.' },
         evidence: { ...string, maxLength: 120, description: 'Short explanation of the identity match.' },
@@ -87,7 +88,7 @@ export const RECOVER_MAINTENANCE_SAVE_TOOL = tool('RecoverMaintenanceSave', 'Ins
 
 export const MEMORY_TOOLS = [
     tool('ReadMemory', 'Read current memories. Returns items, total (matching record count) and next (complete arguments for continuation, or null). Full items contain collection, key, value and maintenanceRange. When a source summary batch is known, generatedBy contains its one-based floor range {from, to}. One page holds up to '
-        + MEMORY_PAGE_SIZE + ' records and ' + MEMORY_PAGE_CHARS + ' characters; a longer item returns a serialized-item excerpt and nextTextOffset. Concatenate excerpts to recover the complete item. If a record changes between excerpts, memory_updated identifies it in records and the incomplete excerpts are not a complete current record.', {
+        + MEMORY_PAGE_SIZE + ' records and ' + MEMORY_PAGE_CHARS + ' characters; a longer item returns a serialized-item excerpt and nextTextOffset. Concatenate excerpts to recover the complete item. When restarted is true, replace the earlier excerpts for this record with the new text starting at offset zero.', {
         collection: { ...collection, description: 'Memory section to read; events contains L2 event cards. Omit to search all sections.' },
         view: { type: 'string', enum: ['full', 'cards'], description: 'Default full. For collection events, cards returns only {collection,key,title,timeLabel,participants,memoryRole,summary} in numeric event ID order.' },
         key: { ...string, description: 'One record in collection; with textOffset, continues from nextTextOffset.' },
@@ -109,7 +110,7 @@ export const MEMORY_TOOLS = [
         offset: { ...integer, description: 'Character offset within the first floor. Default 0.' },
         view: { type: 'string', enum: ['story', 'raw'], description: 'Default story.' },
     }, ['floor']),
-    tool('EditMemory', 'Validate and stage one complete edit list atomically for this task. Edits run in list order; a renamed record uses its new key in later edits, and keys stay unique so each edit has one target. References are checked on the final list, so a deletion and corrections to its references can be submitted together in either order. Returns status staged and changed (operation count); these changes are visible to later reads and tools in this task, but are not saved yet. status unchanged with changed: 0 means an empty list or unchanged values. On validation failure returns status needs_fix and rejected:[{entry,field,code,message,expected?}]. expected gives accepted fields, values or type and bounds; unchecked lists checks needing valid input first. The rejected list takes no effect; earlier valid lists remain staged. A memory_updated error lists conflicting records as {collection,key} in records. Read the current targets before correcting the affected edits. The application submits the accumulated valid work once when this task finishes.', {
+    tool('EditMemory', 'Validate and stage one complete edit list atomically for this task. Edits run in list order; a renamed record uses its new key in later edits, and keys stay unique so each edit has one target. References are checked on the final list, so a deletion and corrections to its references can be submitted together in either order. Returns status staged and changed (operation count); these changes are visible to later reads and tools in this task, but are not saved yet. status unchanged with changed: 0 means an empty list or unchanged values. On validation failure returns status needs_fix and rejected:[{entry,field,code,message,expected?}]. expected gives accepted fields, values or type and bounds; unchecked lists checks needing valid input first. The rejected list takes no effect; earlier valid lists remain staged. Send only the fields you want to change. At save time, each supplied field replaces its latest value; other fields keep their current values. The application submits the accumulated valid work once when this task finishes.', {
         edits: { type: 'array', items: edit, description: 'Corrections, deletions and complete event merges; [] when no changes.' },
         note: { ...string, description: 'Optional brief explanation of changes or unresolved issues, in the dialogue language.' },
     }, ['edits']),

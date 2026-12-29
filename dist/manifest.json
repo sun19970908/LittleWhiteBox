@@ -1,5 +1,5 @@
 {
-  "buildId": "9d2ab5510cb6e0e69d1f",
+  "buildId": "89e8d2f3b403eb0a75f1",
   "entries": {
     "apps/assistant": {
       "file": "apps/assistant-C5YwFfLW.js",
@@ -36,7 +36,7 @@
       ]
     },
     "apps/story-summary": {
-      "file": "apps/story-summary-CcJE1Uo-.js",
+      "file": "apps/story-summary-D_Ys12tt.js",
       "css": [
         "assets/settings-ui-BTCFlfxm.css"
       ]
@@ -265,14 +265,15 @@
         "assets/settings-ui-BTCFlfxm.css"
       ]
     },
-    "apps/story-summary-CcJE1Uo-.js": {
+    "apps/story-summary-D_Ys12tt.js": {
       "imports": [
         "shared/preload-helper-BdDHxvum.js",
-        "shared/domain-Drnk9Uy-.js",
+        "shared/ranges-B41JBnb0.js",
         "shared/viewport-DmQ4kouW.js",
         "shared/identifier-BmY7aKNz.js",
         "shared/models-DvXwpOzN.js",
-        "shared/relation-graph-DoPcTtyV.js",
+        "shared/events-6sIT_Mdv.js",
+        "shared/relation-graph-DIcH4TfI.js",
         "shared/plan-contract-Due0hnUA.js",
         "shared/settings-panel-BfP9_YOH.js",
         "shared/settings-markup-DgRoVd5o.js",
@@ -387,9 +388,9 @@
         "shared/host-CS5nAZ7D.js",
         "shared/character-write-1h9D3gM7.js",
         "shared/fflate-BlfIrDfz.js",
-        "shared/story-summary-CPl2iDpQ.js",
+        "shared/story-summary-D8o2E-P-.js",
         "shared/generate-interceptor-DH2fC5Q9.js",
-        "shared/prompt-CoyhhhVi.js",
+        "shared/prompt-NBFFwkj4.js",
         "shared/gallery-cache-CRK_Xfy7.js",
         "shared/scene-source-DQZJWm3O.js",
         "shared/image-marker-syntax-EluNoBC0.js",
@@ -486,7 +487,7 @@
       ],
       "dynamicImports": [
         "shared/gateway-BGmwo4Cj.js",
-        "shared/story-summary-CPl2iDpQ.js",
+        "shared/story-summary-D8o2E-P-.js",
         "shared/assistant-LqVE9j9B.js",
         "shared/settings-repository-rsqLmirx.js",
         "shared/provider-resolution-CIFBWAiy.js",
@@ -1784,14 +1785,6 @@
       "dynamicImports": [],
       "css": []
     },
-    "shared/domain-Drnk9Uy-.js": {
-      "imports": [
-        "shared/js-sha256-CjrkMIxL.js",
-        "shared/event-source-5i_pHCyk.js"
-      ],
-      "dynamicImports": [],
-      "css": []
-    },
     "shared/draw-backend-copy-BHjKySWX.js": {
       "imports": [
         "shared/identity-B-dcJ647.js"
@@ -1916,7 +1909,7 @@
       "dynamicImports": [],
       "css": []
     },
-    "shared/event-source-5i_pHCyk.js": {
+    "shared/events-6sIT_Mdv.js": {
       "imports": [
         "shared/identifier-BmY7aKNz.js",
         "shared/js-sha256-CjrkMIxL.js"
@@ -2740,9 +2733,9 @@
       "dynamicImports": [],
       "css": []
     },
-    "shared/projection-COKET4WA.js": {
+    "shared/projection-w2q5h_wK.js": {
       "imports": [
-        "shared/event-source-5i_pHCyk.js",
+        "shared/events-6sIT_Mdv.js",
         "shared/message-source-Dl_a4dYN.js",
         "shared/anchor-source-CzkmfwUJ.js",
         "shared/inscription-EayxglBO.js"
@@ -2750,14 +2743,14 @@
       "dynamicImports": [],
       "css": []
     },
-    "shared/prompt-BsVdJE8A.js": {
+    "shared/prompt-Bkw6cIT1.js": {
       "imports": [
-        "shared/prompt-CoyhhhVi.js"
+        "shared/prompt-NBFFwkj4.js"
       ],
       "dynamicImports": [],
       "css": []
     },
-    "shared/prompt-CoyhhhVi.js": {
+    "shared/prompt-NBFFwkj4.js": {
       "imports": [
         "shared/preload-helper-BdDHxvum.js",
         "shared/constants-RJ4jNr01.js",
@@ -2765,20 +2758,20 @@
         "shared/debug-core-B41ZvviB.js",
         "shared/abort-utils-C76zWFGO.js",
         "shared/server-storage-7wzeI6Sg.js",
-        "shared/domain-Drnk9Uy-.js",
+        "shared/ranges-B41JBnb0.js",
         "shared/image-marker-syntax-EluNoBC0.js",
         "shared/chat-message-image-markup-n_NoHH-k.js",
         "shared/vertex-config-1ty2Chil.js",
         "shared/models-DvXwpOzN.js",
         "shared/model-D4f3IdmU.js",
-        "shared/event-source-5i_pHCyk.js",
+        "shared/events-6sIT_Mdv.js",
         "shared/db-Dmuw8vrP.js",
         "shared/tts-message-markup-BWlclh_A.js",
         "shared/anchor-source-CzkmfwUJ.js"
       ],
       "dynamicImports": [
         "shared/server-storage-7wzeI6Sg.js",
-        "shared/prompt-CoyhhhVi.js"
+        "shared/prompt-NBFFwkj4.js"
       ],
       "css": []
     },
@@ -2940,6 +2933,14 @@
       "dynamicImports": [],
       "css": []
     },
+    "shared/ranges-B41JBnb0.js": {
+      "imports": [
+        "shared/js-sha256-CjrkMIxL.js",
+        "shared/events-6sIT_Mdv.js"
+      ],
+      "dynamicImports": [],
+      "css": []
+    },
     "shared/reasoning-capabilities-DcowEqj6.js": {
       "imports": [
         "shared/vertex-config-1ty2Chil.js"
@@ -2984,9 +2985,9 @@
       ],
       "css": []
     },
-    "shared/relation-graph-DoPcTtyV.js": {
+    "shared/relation-graph-DIcH4TfI.js": {
       "imports": [
-        "shared/domain-Drnk9Uy-.js",
+        "shared/ranges-B41JBnb0.js",
         "shared/error-guidance-Cpmi65bN.js"
       ],
       "dynamicImports": [],
@@ -3480,7 +3481,7 @@
       "dynamicImports": [],
       "css": []
     },
-    "shared/story-summary-CPl2iDpQ.js": {
+    "shared/story-summary-D8o2E-P-.js": {
       "imports": [
         "shared/preload-helper-BdDHxvum.js",
         "shared/constants-RJ4jNr01.js",
@@ -3490,8 +3491,8 @@
         "shared/abort-utils-C76zWFGO.js",
         "shared/fflate-BlfIrDfz.js",
         "shared/generate-interceptor-DH2fC5Q9.js",
-        "shared/domain-Drnk9Uy-.js",
-        "shared/prompt-CoyhhhVi.js",
+        "shared/ranges-B41JBnb0.js",
+        "shared/prompt-NBFFwkj4.js",
         "shared/viewport-DmQ4kouW.js",
         "shared/identifier-BmY7aKNz.js",
         "shared/iframe-messaging-DZnW7l62.js",
@@ -3513,9 +3514,9 @@
         "shared/js-sha256-CjrkMIxL.js",
         "shared/model-list-DT58LZcl.js",
         "shared/settings-repository-rsqLmirx.js",
-        "shared/event-source-5i_pHCyk.js",
+        "shared/events-6sIT_Mdv.js",
         "shared/db-Dmuw8vrP.js",
-        "shared/relation-graph-DoPcTtyV.js",
+        "shared/relation-graph-DIcH4TfI.js",
         "shared/plan-contract-Due0hnUA.js",
         "shared/prompt-cache-usage-7b27d_De.js",
         "shared/message-source-Dl_a4dYN.js"
@@ -3524,13 +3525,13 @@
         "shared/streaming-generation-C9PxPkFE.js",
         "shared/db-Dmuw8vrP.js",
         "runtime/agent-core-PBEhSq-r.js",
-        "shared/projection-COKET4WA.js"
+        "shared/projection-w2q5h_wK.js"
       ],
       "css": []
     },
-    "shared/story-summary-CVrVs0c2.js": {
+    "shared/story-summary-V2BTv_f0.js": {
       "imports": [
-        "shared/story-summary-CPl2iDpQ.js"
+        "shared/story-summary-D8o2E-P-.js"
       ],
       "dynamicImports": [],
       "css": []

@@ -14,9 +14,10 @@ import {
 import {
     applyExactSummaryHistoryUndo,
     buildSummaryUndo,
+    summaryBatchChanges,
 } from "./summary-undo.js";
 import { isRelationFact, parseRelationTarget, factKey, FACTS_LIMIT_PER_SUBJECT } from "./fact-predicates.js";
-import { createFactIdAllocator } from './fact-identity.js';
+import { createRecordIdAllocator, initializeRecordNumbers } from './record-identity.js';
 import { projectSummaryEvent, normalizeEventStringArray } from "./events.js";
 import { upgradeStoredEventMemoryRoles } from "./migrations/event-memory-role.js";
 import { upgradeSummaryHistory, createSummaryBatch } from './summary-history.js';
@@ -237,6 +238,7 @@ function normalizeSummaryStore(store) {
         store.json = json.value;
         changed = true;
     }
+    if (initializeRecordNumbers(store, summaryBatchChanges)) changed = true;
 
     // Alias mappings are identity vocabulary, not summary-history state.
     // Old versions persisted rollback-only migration snapshots; they no
@@ -332,7 +334,7 @@ export function extractRelationshipsFromFacts(facts) {
             const to = parseRelationTarget(f.p);
             if (!to) return null;
             return {
-                from: f.s,
+                id: f.id, from: f.s,
                 to,
                 label: f.o,
                 trend: f.trend || '',
@@ -345,41 +347,48 @@ export function extractRelationshipsFromFacts(facts) {
 // Facts 合并（KV 覆盖模型）
 // ═══════════════════════════════════════════════════════════════════════════
 
-export function mergeFacts(existingFacts, updates, floor) {
+export function mergeFacts(existingFacts, updates, floor, store) {
     const map = new Map();
+    const keysById = new Map();
 
     for (const f of existingFacts || []) {
         if (!f.retracted) {
-            map.set(factKey(f), f);
+            const key = factKey(f);
+            map.set(key, f);
+            keysById.set(f.id, key);
         }
     }
 
-    const allocateFactId = createFactIdAllocator(existingFacts);
+    const allocateFactId = createRecordIdAllocator('facts', existingFacts, store);
 
     for (const u of updates || []) {
         if (!u.s || !u.p) continue;
 
-        const key = factKey(u);
+        const key = u.id ? keysById.get(u.id) : factKey(u);
+        const existing = map.get(key);
+        // A deleted fact's old labels may already belong to a different row.
+        if (u.id && existing?.id !== u.id) continue;
 
         if (u.retracted === true) {
-            map.delete(key);
+            // A later update through another alias can still target this same ID.
+            if (existing) map.set(key, { ...existing, retracted: true });
             continue;
         }
 
         if (!u.o || !String(u.o).trim()) continue;
 
-        const existing = map.get(key);
         const newFact = {
             id: existing?.id || allocateFactId(),
-            s: u.s.trim(),
-            p: u.p.trim(),
+            s: existing?.s ?? u.s.trim(),
+            p: existing?.p ?? u.p.trim(),
             o: String(u.o).trim(),
             since: floor,
             _isState: existing?._isState ?? !!u.isState,
         };
 
-        if (isRelationFact(newFact) && u.trend) {
-            newFact.trend = u.trend;
+        const trend = u.trend === undefined ? existing?.trend : u.trend;
+        if (isRelationFact(newFact) && trend) {
+            newFact.trend = trend;
         }
 
         if (existing?._addedAt != null) {
@@ -391,8 +400,9 @@ export function mergeFacts(existingFacts, updates, floor) {
         map.set(key, newFact);
     }
 
+    const active = [...map.values()].filter(f => !f.retracted);
     const factsBySubject = new Map();
-    for (const f of map.values()) {
+    for (const f of active) {
         if (f._isState) continue;
         const arr = factsBySubject.get(f.s) || [];
         arr.push(f);
@@ -409,7 +419,7 @@ export function mergeFacts(existingFacts, updates, floor) {
         }
     }
 
-    return Array.from(map.values()).filter(f => !toRemove.has(factKey(f)));
+    return active.filter(f => !toRemove.has(factKey(f)));
 }
 
 
@@ -424,7 +434,7 @@ export function migrateToFacts(json) {
     if (json.facts?.length) return json.facts;
 
     const facts = [];
-    const allocateFactId = createFactIdAllocator();
+    const allocateFactId = createRecordIdAllocator('facts');
 
     // 迁移 world（worldUpdate 的持久化结果）
     for (const w of json.world || []) {
@@ -488,7 +498,9 @@ function normalizeArcProgress(value) {
 export function mergeNewData(oldJson, parsed, endMesId, options = {}) {
     const beforeJson = structuredClone(oldJson || {});
     const merged = structuredClone(oldJson || {});
-    const incoming = canonicalizeIncrementalSummaryData(parsed || {}, merged.characterAliases || []);
+    // Resolve this batch's names once, using any identity corrections it carries.
+    const { aliasChanged, mergedFactIds } = applyCharacterAliasUpdates(merged, parsed?.characterAliasUpdates || [], endMesId);
+    const incoming = canonicalizeIncrementalSummaryData(parsed || {}, merged.characterAliases || [], mergedFactIds);
 
     // 初始化大总结的各部分
     merged.keywords ||= [];
@@ -534,7 +546,7 @@ export function mergeNewData(oldJson, parsed, endMesId, options = {}) {
         if (!name) return;
         const key = normalizeCharacterNameKey(name);
         const existing = arcMap.get(key);
-        const progress = normalizeArcProgress(update.progress);
+        const progress = normalizeArcProgress(update.progress ?? existing?.progress ?? 0);
         if (existing) {
             existing.trajectory = update.trajectory;
             existing.progress = progress;
@@ -555,22 +567,10 @@ export function mergeNewData(oldJson, parsed, endMesId, options = {}) {
     merged.arcs = Array.from(arcMap.values());
 
     // facts 与其他大总结字段参与同一次合并及撤销差量。
-    merged.facts = mergeFacts(merged.facts, incoming.factUpdates || [], endMesId);
+    merged.facts = mergeFacts(merged.facts, incoming.factUpdates || [], endMesId, options?.store);
 
-    const aliasResult = applyCharacterAliasUpdates(merged, incoming.characterAliasUpdates || [], endMesId);
-    const undo = buildSummaryUndo(beforeJson, aliasResult.json, {
-        aliasChanged: aliasResult.aliasChanged,
-    });
-
-    if (options?.returnMeta) {
-        return {
-            json: aliasResult.json,
-            aliasChanged: aliasResult.aliasChanged,
-            undo,
-        };
-    }
-
-    return aliasResult.json;
+    if (options?.returnMeta) return { json: merged, aliasChanged, undo: buildSummaryUndo(beforeJson, merged, { aliasChanged }) };
+    return merged;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

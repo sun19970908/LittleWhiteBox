@@ -60,6 +60,21 @@ test('character alias update canonicalizes structured names and keeps natural su
     ]);
 });
 
+// Merging aliases keeps one complete fact, including an intentionally absent
+// trend. Reusing the older label would inject a contradictory attitude.
+test('alias fact merges do not inherit a trend absent from the newer fact', () => {
+    const older = { id: 'f-1', s: '道长', p: '对大小姐的看法', o: '亲密无间', trend: '亲密', _addedAt: 19 };
+    const newer = { id: 'f-2', s: '李玄清', p: older.p, o: '拒绝往来', _addedAt: 39 };
+    for (const facts of [[older, newer], [newer, older]]) {
+        const json = { facts: structuredClone(facts) };
+        const { mergedFactIds } = applyCharacterAliasUpdates(json, [
+            { to: '李玄清', from: ['道长'], evidence: '#40 道长报出本名李玄清' },
+        ], 39);
+        assert.deepEqual(json.facts, [{ ...newer, _addedAt: older._addedAt }]);
+        assert.equal(mergedFactIds.get(older.id), newer.id);
+    }
+});
+
 test('missing explicit bridge produces no alias change', () => {
     const json = baseSummary();
     const result = applyCharacterAliasUpdates(json, [], 39);
@@ -148,25 +163,16 @@ test('alias update target can point to an existing alias and still stores the ca
     ]);
 });
 
-test('conflicting alias update does not rebind an existing alias source', () => {
+test('a new identity correction replaces the previous alias mapping and its evidence', () => {
     const result = mergeCharacterAliasEdges([
         { from: '道长', to: '李玄清', evidence: '#37 道长报出本名李玄清', _addedAt: 39 },
     ], [
-        { to: '王玄清', from: ['道长'], evidence: '#45 模型误把道长写成王玄清' },
+        { to: '王玄清', from: ['道长'], evidence: '#45 道长澄清自己姓王' },
     ], 45);
 
-    assert.deepEqual(result.accepted, []);
+    assert.deepEqual(result.accepted, result.aliases);
     assert.deepEqual(result.aliases, [
-        { from: '道长', to: '李玄清', evidence: '#37 道长报出本名李玄清', _addedAt: 39 },
-    ]);
-    assert.deepEqual(result.conflicts, [
-        {
-            from: '道长',
-            existingTo: '李玄清',
-            rejectedTo: '王玄清',
-            evidence: '#45 模型误把道长写成王玄清',
-            _addedAt: 45,
-        },
+        { from: '道长', to: '王玄清', evidence: '#45 道长澄清自己姓王', _addedAt: 45 },
     ]);
 });
 

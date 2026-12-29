@@ -31,9 +31,9 @@ import { summaryFailureReason } from '../summary-failure.js';
 import { createSummaryDiagnostics } from '../summary-diagnostics.js';
 import { getChatIdentity } from '../data/chat-identity.js';
 import { applySummarySectionEdit } from '../data/section-edits.js';
+import { projectEditedSummaryEvents } from '../data/events.js';
 import { stampEditedCharacters } from '../data/character-edits.js';
 import { sameMemory } from '../maintenance/domain.js';
-import { mergeEditedFactsWithTimestamps } from '../data/fact-edits.js';
 import { createMetrics } from '../vector/retrieval/metrics.js';
 import { createEmbeddingFailureError } from '../vector/llm/embedding-failure.js';
 import { buildRAggregateText } from '../vector/pipeline/state-vector-input.js';
@@ -738,8 +738,10 @@ test('dream capture preserves final prompt bytes and reports only admitted sourc
 function manualPanelEntry(errors, execution = null, messages = []) {
     return entry(['handleFrameMessage', 'buildFramePayload', 'cancelActiveSummaryExecution'], {
         ...mod, structuredClone, document: { getElementById: () => ({}) }, isTrustedMessage: () => true,
-        getContext: () => host.context, getChatIdentity, VALID_SECTIONS: ['keywords', 'arcs', 'facts'],
-        applySummarySectionEdit, mergeEditedFactsWithTimestamps, getCurrentFloorHint: () => host.context.chat.length - 1,
+        getContext: () => host.context, getChatIdentity, VALID_SECTIONS: ['keywords', 'arcs', 'facts', 'characterAliases', 'events'],
+        projectEditedSummaryEvents, cancelEmbeddingWriteTasks() {}, buildEventVectorText: event => event?.summary,
+        async deleteEventVectorsByIds() {}, invalidateLexicalIndex() {}, async syncEventVectorsOnEdit() {},
+        applySummarySectionEdit, getCurrentFloorHint: () => host.context.chat.length - 1,
         cancelRecallAndClearPrompt() {}, memoryMaintenance: { cancel: () => assert.fail('manual edit cancelled maintenance') },
         activeSummaryExecution: execution, cancelPendingHide() {}, refreshEntityLexiconAndWarmup() {},
         runVectorWriteTask: vectorWrites.runVectorWriteTask, VECTOR_WRITE_SCOPES: vectorWrites.VECTOR_WRITE_SCOPES,
@@ -783,64 +785,53 @@ for (const scenario of ['saved', 'failed', 'stale-chat']) {
     });
 }
 
-// Acceptance: saving a manual correction cancels generation synchronously, even
-// after its response arrived; it must not discard maintenance or overwrite the edit.
-// Cost: silently losing user-authored memory and paying for another generation.
-for (const section of ['facts', 'aliases']) for (const phase of ['request', 'response']) {
-    test(`manual ${section} save protects edits during summary ${phase}`, async () => {
-        await importFixture();
+// Changing memory must not discard a paid summary. The last writer wins
+// only the fields it changed; failure costs a request or silently loses data.
+for (const order of ['manual-first', 'generation-first']) {
+    test(`manual edits and incremental generation use confirmed save order (${order})`, async () => {
+        const original = await importFixture();
         host.context.chat.push({ mes: '次日', is_user: true }, { mes: '共同出发', is_user: false });
-        const controller = new AbortController();
-        const panel = manualPanelEntry([], { controller });
-        if (section === 'aliases') panel.memoryMaintenance = { cancel() {} };
-        const errors = [];
-        panel.reportMemorySaveFailure = error => errors.push(error.code);
-        let entered, respond, finishSave, observedStage, calls = 0;
-        const started = new Promise(resolve => { entered = resolve; });
-        host.generate = () => { calls++; entered(); return new Promise(resolve => { respond = resolve; }); };
-        const running = mod.runSummaryGeneration(25, { trigger: { delayFloors: 0 } }, {
-            onProgress: ({ stage }) => { observedStage = stage; },
-        }, { signal: controller.signal });
-        await started;
-        const response = JSON.stringify({ events: [],
-            factUpdates: [{ s: '夏实', p: '回收原因', o: '模型旧值', isState: false }],
-            characterAliasUpdates: [{ from: ['小夏'], to: '旅人', evidence: '模型旧解释' }],
-        });
-        let saving, edited;
-        try {
-            if (phase === 'response') {
-                const maintenance = mod.createMemorySession(readMaintenanceState()); maintenance.initial();
-                maintenance.runTool('EditMemory', { edits: [fixFact] });
-                host.afterSave = () => new Promise(resolve => { finishSave = resolve; });
-                saving = saveMaintenanceSession(maintenance);
-                while (!finishSave) await Promise.resolve();
-                respond(response);
-                await nextTurn();
-                assert.equal(observedStage, 'save_confirmation');
-            }
-            if (section === 'facts') {
-                const facts = structuredClone(ext().storySummary.json.facts);
-                facts[0].o = '用户刚保存的修正';
-                edited = editSection(panel, 'facts', facts);
-            } else edited = panel.handleFrameMessage({ data: { type: 'UPDATE_CHARACTER_ALIASES',
-                aliases: [{ from: '小夏', to: '夏实', evidence: '用户确认的身份' }] } });
-            assert.equal(controller.signal.aborted, true);
-        } finally {
+        const controller = new AbortController(), errors = [];
+        const panel = manualPanelEntry(errors, { controller });
+        const facts = structuredClone(original.facts);
+        facts[0].o = '用户刚保存的修正';
+        facts[1].o = '保管药箱';
+        facts[2].p = '居住地';
+        const manual = async () => {
+            await editSection(panel, 'facts', facts, original.facts);
+            await editSection(panel, 'characterAliases', [{ from: '小夏', to: '夏实', evidence: '用户确认的身份' }], []);
+        };
+        let calls = 0, editing;
+        host.generate = async () => {
+            calls++;
+            if (order === 'manual-first') await manual();
+            return JSON.stringify({ events: [],
+                factUpdates: [{ s: '夏实', p: '回收原因', o: '新剧情确认', isState: false },
+                    { s: '小夏', p: '行程', o: '今天出发', isState: false },
+                    { s: '旅人', p: '现居城市', o: '北京', isState: false }],
+                characterAliasUpdates: [{ from: ['小夏', '远行者'], to: '旅人', evidence: '次日确认' }],
+            });
+        };
+        if (order === 'generation-first') host.afterSave = () => {
             host.afterSave = null;
-            finishSave?.();
-            respond(response);
-            await saving;
-            await edited;
-        }
-        const result = await running;
-        assert.equal(result.cancelled, true);
-        assert.equal(result.committed === true, false);
+            editing = manual();
+        };
+        const result = await mod.runSummaryGeneration(25, { trigger: { delayFloors: 0 } }, {}, { signal: controller.signal });
+        await editing;
+        assert.equal(controller.signal.aborted, false);
+        assert.equal(result.committed, true);
         assert.deepEqual(errors, []);
         assert.equal(calls, 1);
-        assert.equal(disk().storySummary.lastSummarizedMesId, 23);
-        if (section === 'facts') assert.equal(disk().storySummary.json.facts[0].o, '用户刚保存的修正');
-        else assert.equal(disk().storySummary.json.characterAliases[0].to, '夏实');
-        if (phase === 'response') assert.equal(disk().storySummary.summaryHistory[0].maintenance.length, 1);
+        const { json, lastSummarizedMesId } = disk().storySummary;
+        assert.equal(lastSummarizedMesId, 25);
+        assert.equal(json.facts.find(f => f.p === '回收原因').o, order === 'manual-first' ? '新剧情确认' : facts[0].o);
+        assert.equal(json.facts.find(f => f.p === '物品').o, facts[1].o);
+        assert.equal(json.facts.find(f => f.id === facts[2].id).p, '居住地');
+        assert.equal(json.facts.find(f => f.id === facts[2].id).o, '北京');
+        assert.equal(json.facts.some(f => f.p === '现居城市'), false);
+        assert.equal(json.facts.find(f => f.p === '行程').s, '旅人');
+        assert.equal(json.characterAliases.find(a => a.from === '小夏').to, order === 'manual-first' ? '旅人' : '夏实');
+        assert.equal(json.characterAliases.find(a => a.from === '远行者').to, '旅人');
         assert.deepEqual(disk(), ext());
     });
 }
@@ -947,25 +938,25 @@ for (const order of ['agent-first', 'user-first']) test(`manual edit coexists wi
     assert.equal(disk().storySummary.json.facts.find(fact => fact.p === '物品').o, '代为保管药箱');
 });
 
-// Acceptance: a user-edited target makes only the Agent's stale edit reread;
-// the maintenance session remains usable. Cost: overwriting user edits or wasted runs.
-test('maintenance can reread a manually changed target and continue', async () => {
+// The same field must follow confirmed save order, including after reload.
+// A stale editor or stale receipt would silently lose the later correction.
+for (const order of ['agent-first', 'user-first']) test(`last saved fact value survives reload (${order})`, async () => {
     await importFixture();
     const session = mod.createMemorySession(readMaintenanceState()); session.initial();
-    session.runTool('EditMemory', { edits: [fixFact] });
-    const edited = structuredClone(ext().storySummary.json.facts);
+    const previous = structuredClone(ext().storySummary.json.facts), edited = structuredClone(previous);
     edited[0].o = '用户补充的信息';
-    const errors = [];
-    await editSection(manualPanelEntry(errors), 'facts', edited);
-    assert.deepEqual(errors, []);
-    await assert.rejects(saveMaintenanceSession(session), { code: 'memory_updated' });
-    session.discard();
-    const latest = session.runTool('ReadMemory', { collection: 'facts', key: fixFact.key }, readMaintenanceState());
-    assert.equal(latest.items[0].value.o, '用户补充的信息');
     session.runTool('EditMemory', { edits: [fixFact] });
-    const saved = await saveMaintenanceSession(session);
-    assert.equal(saved.receipt.operations.length, 1);
-    assert.equal(disk().storySummary.json.facts[0].o, fixFact.patch.o);
+    const errors = [];
+    let saved;
+    if (order === 'agent-first') saved = await saveMaintenanceSession(session);
+    await editSection(manualPanelEntry(errors), 'facts', edited, previous);
+    if (order === 'user-first') saved = await saveMaintenanceSession(session);
+    assert.deepEqual(errors, []);
+    assert.equal(saved.receipt.operations[0].changes[0].before.o, order === 'agent-first' ? previous[0].o : edited[0].o);
+    const expected = order === 'agent-first' ? edited[0].o : fixFact.patch.o;
+    assert.equal(disk().storySummary.json.facts[0].o, expected);
+    host.metadata = structuredClone(host.files.get(host.context.chatId)); mod.reload(); mod.getSummaryStore();
+    assert.equal(readMaintenanceState().json.facts[0].o, expected);
 });
 
 // Acceptance: editing visible facts cannot reactivate a hidden retracted fact.
@@ -1280,6 +1271,179 @@ function summaryExecutionHarness(overrides = {}) {
     return { ...ui, messages, errors, toasts, summaryDiagnostics, isRunning: () => running };
 }
 
+// Acceptance: a usable story with nonstandard labels saves once, survives
+// reload and can be maintained and undone. Cost: duplicate charges or lost memory.
+test('bad labels clear stale trends and single names and causes survive one save', async () => {
+    const relationship = { id: 'f-6', s: '夏实', p: '对旅人的看法', o: '愿意同行', _isState: true, trend: '亲密', since: 23 };
+    const unchanged = { id: 'f-7', s: '夏实', p: '对药君的看法', o: '值得信任', _isState: true, trend: '投缘', since: 23 };
+    host.fixture.json.facts.push(relationship, unchanged);
+    host.fixture.json.arcs.push({ name: '夏实', trajectory: '决定同行', progress: 0.6, moments: [] },
+        { name: '旅人', trajectory: '学着独行', progress: 0.4, moments: [] });
+    host.fixture.json.keywords.push({ text: '旅途', weight: '核心' });
+    const before = await importFixture();
+    host.context.chat.push({ mes: '要一起走吗？', is_user: true }, { mes: '夏实把地图还给旅人，决定断绝往来，独自去找向导。', is_user: false });
+    let calls = 0;
+    host.generate = async () => {
+        calls++;
+        return JSON.stringify({
+            events: [
+                { summary: '夏实把地图还给旅人。 (#25至#26)', memoryRole: '友情', participants: ['夏实', null, '旅人'],
+                    causedBy: ['evt-4', 'evt-99', 'new-1'] },
+                { summary: '夏实去找向导。 (#26)', participants: ' 向导 ', causedBy: 'new-1' },
+            ],
+            newCharacters: ' 向导 ',
+            factUpdates: [
+                { s: relationship.s, p: relationship.p, o: '拒绝往来', trend: '决裂' },
+                { s: unchanged.s, p: unchanged.p, o: '依旧信任药君' },
+                { s: '旅人', p: '对夏实的看法', o: '不愿分开', isState: 'false', trend: {} },
+            ],
+            arcUpdates: [{ name: '夏实', trajectory: '决定独行', progress: '有进展' },
+                { name: '旅人', trajectory: '失去同伴', progress: 0 }],
+            characterAliasUpdates: [{ to: '夏实', from: ['旅人'] }],
+            keywords: [{ text: '同行', weight: '重要' }, null],
+        });
+    };
+    const run = summaryExecutionHarness();
+    await run.autoRunSummaryWithRetry(25, { trigger: { delayFloors: 0 } });
+    assert.equal(calls, 1);
+    assert.equal(disk().storySummary.lastSummarizedMesId, 25);
+    assert.equal(run.messages.some(message => message.type === 'SUMMARY_ERROR'), false);
+    host.metadata = structuredClone(host.files.get(host.context.chatId));
+    mod.reload();
+    const { json } = mod.getSummaryStore();
+    assert.deepEqual(json, disk().storySummary.json);
+    const [event, next] = json.events.slice(-2);
+    assert.equal(event.summary, '夏实把地图还给旅人。 (#25-26)');
+    assert.deepEqual(event.participants, ['夏实', '旅人']);
+    assert.deepEqual(event.causedBy, ['evt-4']);
+    assert.equal(event.memoryRole, '');
+    assert.deepEqual(next.participants, ['向导']);
+    assert.deepEqual(next.causedBy, [event.id]);
+    assert.ok(json.characters.main.some(person => person.name === '向导'));
+    const current = json.facts.find(fact => fact.id === relationship.id);
+    assert.equal(current.o, '拒绝往来');
+    assert.equal(current._isState, true);
+    assert.equal(current.trend, undefined);
+    const retained = json.facts.find(fact => fact.id === unchanged.id);
+    assert.equal(retained.o, '依旧信任药君');
+    assert.equal(retained.trend, unchanged.trend);
+    const added = json.facts.find(fact => fact.p === '对夏实的看法');
+    assert.equal(added._isState, false);
+    assert.equal(added.trend, undefined);
+    assert.deepEqual(json.arcs.map(arc => [arc.trajectory, arc.progress]), [['决定独行', 0.6], ['失去同伴', 0]]);
+    assert.deepEqual(json.keywords, before.keywords);
+    assert.deepEqual(json.characterAliases, before.characterAliases);
+    for (const card of [event, next]) mod.validateRecord('events', card, 25);
+    for (const fact of [current, retained, added]) mod.validateRecord('facts', fact, 25);
+    for (const arc of json.arcs) mod.validateRecord('arcs', arc, 25);
+    assert.equal((await mod.rollbackSummaryOnce(host.context.chatId)).success, true);
+    assert.deepEqual(disk().storySummary.json, before);
+});
+
+// When several names become one person, the last update or withdrawal on
+// any merged ID must win. Cost: progress advances with stale or lost facts.
+for (const withdrawLast of [false, true]) {
+    test(`a fact follows the final alias merge through reload and undo (withdraw last: ${withdrawLast})`, async () => {
+        const p = '现居城市';
+        host.fixture.json.facts.push(
+            { id: 'f-6', s: '小舟', p, o: '成都', since: 15 },
+            { id: 'f-7', s: '林舟', p, o: '北京', since: 23, _isState: true },
+        );
+        const before = await importFixture();
+        host.context.chat.push({ mes: '你是小舟？', is_user: true }, { mes: '旅人承认自己是林舟，小名小舟。', is_user: false });
+        const move = { s: '旅人', p, o: '苏州' };
+        const withdraw = { s: '小舟', p, retracted: true };
+        host.generate = async () => JSON.stringify({
+            events: [],
+            characterAliasUpdates: [{ from: ['旅人', '小舟'], to: '林舟', evidence: '#26 林舟确认身份' }],
+            factUpdates: withdrawLast ? [move, withdraw] : [withdraw, move],
+        });
+        const result = await mod.runSummaryGeneration(25, { trigger: { delayFloors: 0 } });
+        assert.equal(result.committed, true);
+        host.metadata = structuredClone(host.files.get(host.context.chatId));
+        mod.reload();
+        const store = mod.getSummaryStore();
+        assert.equal(store.lastSummarizedMesId, 25);
+        const addresses = store.json.facts.filter(fact => fact.p === p);
+        assert.deepEqual(addresses.map(fact => [fact.id, fact.s, fact.o, fact._isState]),
+            withdrawLast ? [] : [['f-7', '林舟', '苏州', true]]);
+        assert.equal((await mod.rollbackSummaryOnce(host.context.chatId)).success, true);
+        assert.deepEqual(disk().storySummary.json.facts, before.facts);
+    });
+}
+
+// A real deletion is not an alias merge. A stale model update must never
+// overwrite a replacement fact just because it has the old name and predicate.
+test('alias resolution cannot redirect a deleted fact to a new row with the same labels', async () => {
+    const before = await importFixture();
+    const old = before.facts.find(fact => fact.id === 'f-3');
+    const replacement = { s: old.s, p: old.p, o: '广州' };
+    const errors = [], panel = manualPanelEntry(errors);
+    host.context.chat.push({ mes: '你是谁？', is_user: true }, { mes: '旅人自称林舟。', is_user: false });
+    host.generate = async () => {
+        await editSection(panel, 'facts', [replacement], [old]);
+        return JSON.stringify({ events: [], factUpdates: [{ s: old.s, p: old.p, o: '苏州' }],
+            characterAliasUpdates: [{ from: ['旅人'], to: '林舟', evidence: '#26 旅人自报姓名' }] });
+    };
+    const result = await mod.runSummaryGeneration(25, { trigger: { delayFloors: 0 } });
+    assert.deepEqual(errors, []);
+    assert.equal(result.committed, true);
+    const addresses = disk().storySummary.json.facts.filter(fact => fact.p === old.p);
+    assert.equal(addresses.length, 1);
+    assert.notEqual(addresses[0].id, old.id);
+    assert.equal(addresses[0].s, '林舟');
+    assert.equal(addresses[0].o, replacement.o);
+});
+
+// Acceptance: a failed batch stays pending until the retry corrects the exact
+// field. Cost: skipped dialogue or leaking a previous answer into another call.
+test('only the retry of the same batch receives the rejected field, never the raw reply', async () => {
+    const before = await importFixture();
+    host.context.chat.push({ mes: '走吗？', is_user: true }, { mes: '夏实点头，两人出发。', is_user: false });
+    const requests = [];
+    host.generate = async request => {
+        requests.push({ feedback: request.retryFeedback, saved: disk().storySummary });
+        if (requests.length === 3) return JSON.stringify({ events: [] });
+        return JSON.stringify({ events: [
+            { title: '提议出发', summary: '旅人提议出发。 (#25)' },
+            { title: '点头', summary: '夏实点头。 (#26)' },
+            { title: '同行', summary: requests.length === 1 ? 'reply-only private content (#27)' : '两人出发。 (#26)' },
+        ] });
+    };
+    const run = summaryExecutionHarness(), config = { trigger: { delayFloors: 0 } };
+    await run.autoRunSummaryWithRetry(25, config);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].feedback, undefined);
+    assert.deepEqual(requests[1].saved.json, before);
+    assert.equal(requests[1].saved.lastSummarizedMesId, 23);
+    const { feedback } = requests[1];
+    assert.equal(feedback.path, 'events[2].summary');
+    assert.ok(feedback.reason);
+    assert.equal(JSON.stringify(feedback).includes('reply-only'), false);
+    assert.equal(disk().storySummary.json.events.length, before.events.length + 3);
+    assert.equal(disk().storySummary.lastSummarizedMesId, 25);
+    host.context.chat.push({ mes: '然后呢？', is_user: true }, { mes: '继续走。', is_user: false });
+    await run.autoRunSummaryWithRetry(27, config);
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2].feedback, undefined);
+});
+
+test('editing a floor between attempts drops the correction even when the range is unchanged', async () => {
+    await importFixture();
+    host.context.chat.push({ mes: '出发吗？', is_user: true }, { mes: '继续等。', is_user: false });
+    const requests = [];
+    host.generate = async request => {
+        requests.push(request);
+        return requests.length === 1 ? '{}' : JSON.stringify({ events: [{ summary: '两人启程。 (#26)' }] });
+    };
+    const run = summaryExecutionHarness({ sleep: async () => { host.context.chat.at(-1).mes = '两人启程。'; } });
+    await run.autoRunSummaryWithRetry(25, { trigger: { delayFloors: 0 } });
+    assert.equal(requests.length, 2);
+    assert.notEqual(requests[1].newHistoryText, requests[0].newHistoryText);
+    assert.equal(requests[1].retryFeedback, undefined);
+    assert.equal(disk().storySummary.lastSummarizedMesId, 25);
+});
+
 for (const failure of ['request', 'empty', 'parse', 'structure']) {
     test(`1000 floors with 980 summarized: ${failure} failure preserves memory and permits manual retry`, async () => {
         host.context.chat = Array.from({ length: 1000 }, (_, i) => ({ mes: `floor ${i + 1}`, is_user: i % 2 === 0 }));
@@ -1297,6 +1461,11 @@ for (const failure of ['request', 'empty', 'parse', 'structure']) {
         const config = { trigger: { delayFloors: 0 } };
         await run.autoRunSummaryWithRetry(999, config);
         assert.equal(requests.length, 3);
+        assert.equal(requests[0].retryFeedback, undefined);
+        for (const request of requests.slice(1)) {
+            if (failure === 'request') assert.equal(request.retryFeedback, undefined);
+            else assert.equal(request.retryFeedback.code, failure);
+        }
         assert.equal(run.isRunning(), false);
         assert.equal(run.messages.at(-2).isGenerating, false);
         assert.equal(run.messages.at(-1).type, 'CHAT_SUMMARY_STATE');
@@ -1326,6 +1495,7 @@ for (const failure of ['request', 'empty', 'parse', 'structure']) {
         };
         await run.handleManualGenerate(999, config);
         assert.equal(requests.length, 5);
+        assert.ok(requests.slice(3).every(request => request.retryFeedback === undefined));
         assert.equal(mod.getPublishedSummaryStore().lastSummarizedMesId, pending.endMesId);
         assert.equal(run.isRunning(), false);
         const attempts = run.summaryDiagnostics.read(getChatIdentity(host.context)).attempts;
@@ -1653,6 +1823,7 @@ function sourceReloadEntry(tracker, overrides = {}) {
         pendingEmptyDeletion: null, AbortController,
         ...mod, ...vectorWrites, createAbortError, throwIfSignalAborted, memorySaveError, SUMMARY_FEEDBACK_COPY,
         getContext: () => host.context, getChatIdentity, messageSources: tracker, isChatStale: () => false,
+        memoryMaintenance: { deleted: noop, rolledBack: noop },
         ensureHideOwnership: async () => {},
         isStorySummaryEnabledForCurrentChat: () => true, events: {}, frameReady: false,
         MODULE_ID: 'summary', lastRecallLogText: '', activeChatId: host.context.chatId,
@@ -2291,7 +2462,7 @@ async function saveMaintenanceSession(session) {
     return mod.commitMemorySession(session, { runId: 'session-test', calls: [] }, {
         read: readMaintenanceState,
         commit: (next, previous, _impact, validate) => mod.commitSummaryMemory(host.context.chatId, next,
-            { previous, validate, maintenanceWrite: true }),
+            { previous, validate }),
     });
 }
 
@@ -2408,12 +2579,12 @@ for (const change of ['merge', 'chained-merge', 'delete']) {
         const result = await generating;
         assert.equal(result.success, true, JSON.stringify(result));
         assert.equal(calls, 1);
-        // Old evt-4 is gone; new evt-4 must never inherit a self-reference.
-        assert.deepEqual(result.newEventIds, ['evt-4', 'evt-5']);
+        // Never reissue the removed evt-4, even when it was the highest number.
+        assert.deepEqual(result.newEventIds, ['evt-5', 'evt-6']);
         const events = ext().storySummary.json.events;
         const cause = change === 'delete' ? [] : [change === 'chained-merge' ? 'evt-1' : 'evt-2'];
         assert.deepEqual(events.at(-2).causedBy, cause);
-        assert.deepEqual(events.at(-1).causedBy, ['evt-4', ...cause]);
+        assert.deepEqual(events.at(-1).causedBy, ['evt-5', ...cause]);
         assert.deepEqual(events.slice(0, -2), maintained.storySummary.json.events);
         assert.equal(ext().storySummary.json.facts.find(fact => fact.id === 'f-1').o, '新剧情确认的原因');
         assert.equal(ext().storySummary.json.facts.find(fact => fact.id === 'f-3').o, '北京');
@@ -2428,6 +2599,60 @@ for (const change of ['merge', 'chained-merge', 'delete']) {
         assert.deepEqual(disk(), ext());
     });
 }
+
+// Upgrading an existing chat must include retired numbers from its history.
+// Reuse would let an old editor or undo point at a different person's memory.
+test('a pre-counter chat keeps retired IDs and a rejected save spends no number', async () => {
+    await importFixture();
+    await maintain([{ kind: 'delete', collection: 'events', key: 'evt-4' }, { kind: 'delete', collection: 'facts', key: 'f-5' }]);
+    const legacy = disk().storySummary;
+    delete legacy.lastEventNumber;
+    delete legacy.lastFactNumber;
+    const writes = host.writes;
+    host.metadata = structuredClone(host.files.get(host.context.chatId)); mod.reload();
+    const store = mod.getSummaryStore();
+    assert.equal(store.updatedAt, legacy.updatedAt);
+    assert.equal(host.writes, writes);
+    const errors = [], panel = manualPanelEntry(errors);
+    const events = [...store.json.events, { title: '出发', summary: '次日出发', participants: [], causedBy: [] }];
+    host.mode = 'old';
+    await editSection(panel, 'events', events);
+    assert.deepEqual(errors, ['metadata_not_saved']);
+    assert.deepEqual(store.json.events, legacy.json.events);
+    host.mode = 'save';
+    await editSection(panel, 'events', events);
+    await editSection(panel, 'facts', [{ s: '旅人', p: '下一站', o: '杭州' }], []);
+    assert.equal(disk().storySummary.json.events.at(-1).id, 'evt-5');
+    assert.equal(disk().storySummary.json.facts.at(-1).id, 'f-6');
+    assert.deepEqual(disk(), ext());
+});
+
+// One open editor and one background summary must not take each other's
+// records, including after an undo and reload. Cost: lost data and broken links.
+test('generation and manual additions never reuse IDs after rollback and reload', async () => {
+    const base = await importFixture();
+    host.context.chat.push({ mes: '次日', is_user: true }, { mes: '出发', is_user: false });
+    host.generate = async () => JSON.stringify({ events: [{ title: '启程', summary: '他们启程。(#25-26)' }],
+        factUpdates: [{ s: '旅人', p: '行程', o: '启程', isState: false }] });
+    const generate = () => mod.runSummaryGeneration(25, { trigger: { delayFloors: 0 } });
+    assert.equal((await generate()).success, true);
+    const first = disk().storySummary.json;
+    assert.equal((await mod.rollbackSummaryOnce(host.context.chatId)).success, true);
+    host.metadata = structuredClone(host.files.get(host.context.chatId)); mod.reload(); mod.getSummaryStore();
+    assert.equal((await generate()).success, true);
+    const second = disk().storySummary.json;
+    assert.notEqual(second.events.at(-1).id, first.events.at(-1).id);
+    assert.notEqual(second.facts.at(-1).id, first.facts.at(-1).id);
+    const errors = [], panel = manualPanelEntry(errors);
+    const manual = { title: '新事件', summary: '路上遇雨。', causedBy: [], participants: [], memoryRole: '' };
+    await editSection(panel, 'events', [...base.events, manual], base.events);
+    assert.deepEqual(errors, []);
+    const events = disk().storySummary.json.events;
+    assert.deepEqual(events.slice(0, -1), second.events);
+    assert.equal(events.at(-1).title, manual.title);
+    assert.equal(new Set(events.map(event => event.id)).size, events.length);
+    assert.deepEqual(disk(), ext());
+});
 
 for (const action of ['completion', 'outcome', 'anchor', 'summary']) {
     test(`pending generation preserves ${action} maintenance while committing new content`, async () => {
@@ -2560,7 +2785,7 @@ test('index status and repair include earlier runs regardless of results paginat
         version: 2, id: `later-${i}`, runId: `later-run-${i}`, policy: memoryPolicy(), operations: [],
         coverage: { supplied: [], missingAnchors: [] }, outcome: { status: 'partial' },
     });
-    await mod.commitSummaryMemory(host.context.chatId, next, { maintenanceWrite: true });
+    await mod.commitSummaryMemory(host.context.chatId, next);
     host.vectorConfig.enabled = true;
     const maintenance = mod.createMemoryMaintenanceHost({ isEnabled: () => true, changed() {} });
     const first = await maintenance.results(), older = await maintenance.results(10);
@@ -2627,42 +2852,92 @@ test('orphan-only maintenance index cleanup reports no missing memories', async 
 async function completeRange(from = 1, to = 24) {
     const next = mod.readSummaryMemory();
     mod.appendMaintenanceReceipt(next.storySummary, { version: 2, id: `complete-${host.writes}`, runId: 'complete-run', policy: memoryPolicy(),
-        cutoff: host.fixture.cutoff + 1, operations: [], completion: { from, to }, coverage: { supplied: [], missingAnchors: [] } });
-    await mod.commitSummaryMemory(host.context.chatId, next, { maintenanceWrite: true });
+        cutoff: next.storySummary.lastSummarizedMesId + 1, operations: [], completion: { from, to }, coverage: { supplied: [], missingAnchors: [] } });
+    await mod.commitSummaryMemory(host.context.chatId, next);
 }
 const progress = () => mod.maintenanceRanges(ext().storySummary.summaryHistory, ext().storySummary.lastSummarizedMesId);
 
-test('completion survives reload; manual edits invalidate its fixed baseline in the same confirmed save', async () => {
+test('a player correction preserves completed floors after saving and reloading', async () => {
     await importFixture(); await completeRange();
-    host.metadata = structuredClone(host.metadata); mod.reload(); mod.getSummaryStore();
+    const errors = [], previous = structuredClone(ext().storySummary.json.facts);
+    const edited = structuredClone(previous);
+    edited[0].o = '用户改动';
+    await editSection(manualPanelEntry(errors), 'facts', edited, previous);
+    assert.deepEqual(errors, []);
+    host.metadata = structuredClone(host.files.get(host.context.chatId)); mod.reload(); mod.getSummaryStore();
     assert.deepEqual(progress().pending, []);
-    const next = mod.readSummaryMemory(); next.storySummary.json.facts[0].o = '用户改动';
-    await mod.commitSummaryMemory(host.context.chatId, next);
-    assert.deepEqual(progress().pending, [{ from: 1, to: 24 }]);
+    assert.equal(ext().storySummary.json.facts[0].o, '用户改动');
     assert.deepEqual(disk(), ext());
 });
 
-test('late anchors reopen just their floor; clear and same-ID regeneration never resurrect completion', async () => {
+test('clear keeps progress; rebuilding the same anchor ID reopens only its own floor after reload', async () => {
     await importFixture(); await completeRange();
     const next = mod.readSummaryMemory(); next.stateAtoms.push(structuredClone(host.fixture.atoms[0]));
     await mod.commitSummaryMemory(host.context.chatId, next);
     assert.deepEqual(progress().pending, [{ from: 2, to: 2 }]);
     await completeRange(2, 2);
-    const { next: cleared } = mod.invalidateMemoryAnchors(mod.readSummaryMemory(), 1, 'anchors_cleared');
-    await mod.commitSummaryMemory(host.context.chatId, cleared);
+    await mod.invalidateSummaryAnchors(host.context.chatId, 0, 'anchors_cleared');
     assert.equal(ext().stateAtoms.length, 0);
-    const afterClear = progress();
+    assert.deepEqual(progress().pending, []);
     host.metadata = structuredClone(host.metadata); mod.reload(); mod.getSummaryStore();
+    assert.deepEqual(progress().pending, []);
     const rebuilt = mod.readSummaryMemory(); rebuilt.stateAtoms.push(structuredClone(host.fixture.atoms[0]));
     await mod.commitSummaryMemory(host.context.chatId, rebuilt);
-    assert.deepEqual(progress(), afterClear);
+    assert.deepEqual(progress().pending, [{ from: 2, to: 2 }]);
+    assert.deepEqual(disk(), ext());
+});
+
+// Rebuilding 30 of 1,000 floors must neither lose those 30 nor reassign the
+// other 970. Multiple atoms on one floor count once. Cost: missed or paid duplicate work.
+test('a partial rebuild reopens only floors receiving anchors across reload', async () => {
+    host.context.chat = Array.from({ length: 1000 }, (_, index) => ({ mes: String(index), is_user: false }));
+    host.fixture.cutoff = 999;
+    await importFixture();
+    const anchors = Array.from({ length: 30 }, (_, floor) => ({ ...host.fixture.atoms[0], floor, atomId: `atom-${floor}-0` }));
+    const seeded = mod.readSummaryMemory();
+    seeded.stateAtoms = anchors;
+    await mod.commitSummaryMemory(host.context.chatId, seeded);
+    await completeRange(1, 1000);
+    await mod.invalidateSummaryAnchors(host.context.chatId, 0, 'anchors_cleared');
+    assert.deepEqual(progress().completed, [{ from: 1, to: 1000 }]);
+    const extraction = mod.createAnchorExtractionDraft(host.context.chatId, host.context.chat);
+    extraction.addAtoms([...anchors, { ...anchors[0], atomId: 'atom-0-1' }]);
+    for (const { floor } of anchors) extraction.setStatus(floor, { status: 'ok', atoms: floor ? 1 : 2 });
+    extraction.setStatus(30, { status: 'empty', atoms: 0 });
+    await extraction.commit();
+    host.metadata = structuredClone(host.files.get(host.context.chatId)); mod.reload(); mod.getSummaryStore();
+    assert.deepEqual(progress().pending, [{ from: 1, to: 30 }]);
+    assert.deepEqual(progress().completed, [{ from: 31, to: 1000 }]);
+    assert.deepEqual(disk(), ext());
+});
+
+// New work in a previously completed block is not part of the running assignment.
+// Losing that distinction either erases the gap or purchases a redundant model turn.
+test('a late extraction reopens an earlier receipt without interrupting the assigned floors', async () => {
+    await importFixture(); await completeRange(1, 12);
+    const session = mod.createMemorySession(readMaintenanceState());
+    assert.deepEqual(session.initial().task.pending, [{ from: 13, to: 24 }]);
+    const draft = mod.createAnchorExtractionDraft(host.context.chatId, host.context.chat);
+    draft.addAtoms([host.fixture.atoms[0]]);
+    draft.setStatus(1, { status: 'ok', atoms: 1 });
+    await draft.commit();
+    const current = readMaintenanceState();
+    assert.deepEqual(session.runTool('CompleteMaintenance', { from: 1, to: 24 }, current).task.pending, []);
+    session.conclude({ status: 'completed' });
+    const saved = await saveMaintenanceSession(session);
+    assert.equal(saved.outcome.status, 'completed');
+    assert.deepEqual(saved.deferredAnchors, [{ from: 2, to: 2 }]);
+    assert.deepEqual(saved.receipts.filter(r => r.completion).map(r => r.completion), [{ from: 13, to: 24 }]);
+    host.metadata = structuredClone(host.files.get(host.context.chatId)); mod.reload();
+    const next = mod.createMemorySession(readMaintenanceState());
+    assert.deepEqual(next.task().pending, saved.deferredAnchors);
     assert.deepEqual(disk(), ext());
 });
 
 test('own edits retain completed ranges; import replacement and rollback remove their receipts', async () => {
     await importFixture(); await completeRange();
     const next = mod.readSummaryMemory(); next.storySummary.json.facts[0].o = '维护修正';
-    await mod.commitSummaryMemory(host.context.chatId, next, { maintenanceWrite: true });
+    await mod.commitSummaryMemory(host.context.chatId, next);
     assert.deepEqual(progress().pending, []);
     await mod.rollbackSummaryOnce(host.context.chatId);
     assert.deepEqual(progress().completed, []);
