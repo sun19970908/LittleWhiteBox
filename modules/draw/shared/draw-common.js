@@ -1,5 +1,6 @@
 import { ensureDrawVisuals, drawIconHtml, DRAW_LAYERS } from './draw-visuals.js';
 import { getContext } from "../../../../../../extensions.js";
+import { isTauriTavernChatSurfaceManaged } from '../../../integrations/tauritavern/environment.js';
 import { formatScenePlannerProgress, toScenePlannerProgress } from './draw-capsule-copy.js';
 
 // 出场角色检测放在 present-characters.js（同样不依赖宿主模块，便于单测），这里保持原有导出位置。
@@ -869,12 +870,20 @@ async function rebuildRenderedMessageFromState(messageId, {
     const message = ctx.chat?.[messageId];
     if (!message || (chatId !== undefined && String(ctx.chatId || '') !== String(chatId || ''))
         || (expectedMessage && message !== expectedMessage) || isMessageBeingEdited(messageId)) return false;
-    const { messageFormatting } = await import('../../../../../../../script.js');
+    const { messageFormatting, updateMessageBlock } = await import('../../../../../../../script.js');
     const live = getContext();
     if (String(live.chatId || '') !== String(ctx.chatId || '')
         || live.chat?.[messageId] !== message || isMessageBeingEdited(messageId)) return false;
     const mesTextEl = getMesTextElement(messageId);
     if (!mesTextEl) return false;
+    if (isTauriTavernChatSurfaceManaged()) {
+        // Managed ChatSurface owns every runtime source inside .mes_text.
+        // Direct innerHTML detaches claimed <pre> sources and trips ownership
+        // validation, so replace content through the host's transaction.
+        updateMessageBlock(messageId, message, { rerenderMessage: true });
+        await notifyMessageRewritten(messageId);
+        return true;
+    }
     const formatted = messageFormatting(
         message.mes,
         message.name,
