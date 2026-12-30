@@ -1,6 +1,9 @@
 import { DOMPurify } from '../../../../../lib.js';
 import { extension_settings, getContext } from '../../../../extensions.js';
-import { IFRAME_SOURCE, extractExternalUrl, isMessageInRenderWindow, markFormattedCode, markIframeSource } from './iframe-renderer/code-blocks.js';
+import { IFRAME_SOURCE, extractExternalUrl, isMessageInRenderWindow, markFormattedCode } from './iframe-renderer/code-blocks.js';
+import { CODE_VIEW_SELECTOR, createHistoryViews } from './iframe-renderer/history-views.js';
+import { createHeightUpdates, preserveHistoryPosition, resizeViews } from './iframe-renderer/view-sizing.js';
+import { createExternalLoads } from './iframe-renderer/external-loads.js';
 import { createModuleEvents, event_types } from "../core/event-manager.js";
 import { EXT_ID } from "../core/constants.js";
 import { xbLog, CacheRegistry } from "../core/debug-core.js";
@@ -16,21 +19,24 @@ import { startLivePageInspection, clearLivePageInspection, stopLivePageInspectio
 const MODULE_ID = 'iframeRenderer';
 const events = createModuleEvents(MODULE_ID);
 const FORMAT_HOOK = 'afterSanitizeAttributes';
-const RENDERED_WRAPPER = '.xiaobaix-iframe-wrapper[data-xb-hash]';
+const historyViews = createHistoryViews({
+    policyFor: blockPolicy,
+    mount: mountBlock,
+    release: releaseBlock,
+    hash: djb2,
+});
 
 let isGenerating = false;
 // Reformatting a message removes its old iframe without calling our renderer.
 // The mapping must not keep that detached window and document alive.
 let winMap = new WeakMap();
-let lastHeights = new WeakMap();
+const heightUpdates = createHeightUpdates();
 const blobUrls = new WeakMap();
+const externalLoads = createExternalLoads();
 const hashToBlobUrl = new Map();
 const hashToBlobBytes = new Map();
 const blobLRU = [];
 const BLOB_CACHE_LIMIT = 32;
-let lastApplyTs = 0;
-let pendingHeight = null;
-let pendingRec = null;
 let messageListenerBound = false;
 let leasedRuntimeCount = 0;
 
@@ -134,16 +140,18 @@ async function fetchExternalHtml(url, signal) {
     try {
         const r = await fetch(url, { mode: 'cors', signal });
         if (r.ok) return await r.text();
-    } catch (_) { console.warn({ source: import.meta.url, operation: "fetchExternalHtml" }, _); }
+    } catch (error) {
+        if (!signal?.aborted) console.warn({ source: import.meta.url, operation: 'fetchExternalHtml' }, error);
+    }
     return null;
 }
 
-async function loadExternalUrl(iframe, url, settings, { signal, scheduleTimeout = setTimeout } = {}) {
+async function loadExternalUrl(iframe, url, settings, { signal, scheduleTimeout = setTimeout, isCurrent = () => !signal.aborted }) {
     try {
         iframe.srcdoc = '<!DOCTYPE html><html><body style="display:flex;justify-content:center;align-items:center;height:100px;color:#888;font-family:sans-serif;background:transparent">加载中...</body></html>';
 
         let html = await fetchExternalHtml(url, signal);
-        if (signal?.aborted) return;
+        if (!isCurrent()) return;
 
         if (html && settings.variablesCore?.enabled && typeof replaceXbGetVarInString === 'function') {
             try {
@@ -156,25 +164,24 @@ async function loadExternalUrl(iframe, url, settings, { signal, scheduleTimeout 
         if (html) {
             setIframeContent(iframe, html, settings);
             scheduleTimeout(() => {
+                if (!isCurrent()) return;
                 try {
                     const targetOrigin = getIframeTargetOrigin(iframe);
                     postToIframe(iframe, { type: 'probe' }, null, targetOrigin);
                 } catch (e) { console.warn({ source: import.meta.url, operation: "loadExternalUrl" }, e); }
             }, 100);
-        } else {
-            iframe.removeAttribute('srcdoc');
-            iframe.src = url;
-            iframe.style.minHeight = '800px';
-            iframe.setAttribute('scrolling', 'auto');
+            return;
         }
     } catch (err) {
-        if (signal?.aborted) return;
+        if (!isCurrent()) return;
         console.error('[iframeRenderer] 外部URL加载失败:', err);
-        iframe.removeAttribute('srcdoc');
-        iframe.src = url;
-        iframe.style.minHeight = '800px';
-        iframe.setAttribute('scrolling', 'auto');
     }
+    iframe.removeAttribute('srcdoc');
+    iframe.src = url;
+    const expand = () => { iframe.style.minHeight = '800px'; };
+    if (iframe.parentElement?.matches(CODE_VIEW_SELECTOR)) resizeViews([iframe], expand);
+    else expand();
+    iframe.setAttribute('scrolling', 'auto');
 }
 
 function buildWrappedHtml(html) {
@@ -405,9 +412,9 @@ export function mountLeasedIframeRuntime({ source, signal }) {
     }
 }
 
-function getOrCreateWrapper(preEl, selector = '.xiaobaix-iframe-wrapper') {
+function getOrCreateWrapper(preEl) {
     let wrapper = preEl.previousElementSibling;
-    if (!wrapper?.matches(selector)) {
+    if (!wrapper?.classList.contains('xiaobaix-iframe-wrapper')) {
         wrapper = document.createElement('div');
         wrapper.className = 'xiaobaix-iframe-wrapper';
         wrapper.style.cssText = 'margin:0;';
@@ -501,36 +508,7 @@ function handleIframeMessage(event) {
             rec.scheduleHeight(next);
             return;
         }
-        const prev = lastHeights.get(rec.iframe) || 0;
-        if (!data.force && Math.abs(next - prev) < 1) return;
-        if (data.force) {
-            lastHeights.set(rec.iframe, next);
-            requestAnimationFrame(() => { rec.iframe.style.height = `${next}px`; });
-            return;
-        }
-        pendingHeight = next;
-        pendingRec = rec;
-        const now = performance.now();
-        const dt = now - lastApplyTs;
-        if (dt >= 50) {
-            lastApplyTs = now;
-            const h = pendingHeight, r = pendingRec;
-            pendingHeight = null;
-            pendingRec = null;
-            lastHeights.set(r.iframe, h);
-            requestAnimationFrame(() => { r.iframe.style.height = `${h}px`; });
-        } else {
-            setTimeout(() => {
-                if (pendingRec && pendingHeight != null) {
-                    lastApplyTs = performance.now();
-                    const h = pendingHeight, r = pendingRec;
-                    pendingHeight = null;
-                    pendingRec = null;
-                    lastHeights.set(r.iframe, h);
-                    requestAnimationFrame(() => { r.iframe.style.height = `${h}px`; });
-                }
-            }, Math.max(0, 50 - dt));
-        }
+        heightUpdates.schedule(rec.iframe, next, data.force);
         return;
     }
     
@@ -565,22 +543,22 @@ function handleIframeMessage(event) {
 }
 
 export function renderHtmlInIframe(htmlContent, container, preElement) {
+    if (!blockPolicy(preElement)?.ready) return null;
+    return historyViews.open(htmlContent, preElement);
+}
+
+function mountBlock(htmlContent, preElement, wrapper) {
     const settings = getSettings();
-    let wrapper;
     try {
-        const originalHash = djb2(htmlContent);
         const externalUrl = extractExternalUrl(htmlContent);
         const iframe = createRenderIframe();
-        
-        wrapper = getOrCreateWrapper(preElement, RENDERED_WRAPPER);
-        releaseWrapperFrames(wrapper);
-        wrapper.dataset.xbHash = originalHash;
         wrapper.appendChild(iframe);
         preElement.toggleAttribute(IFRAME_SOURCE, true);
         registerIframeMapping(iframe, wrapper);
 
         if (externalUrl) {
-            observeBackgroundTask(loadExternalUrl(iframe, externalUrl, settings), { source: import.meta.url, operation: "renderHtmlInIframe" });
+            observeBackgroundTask(externalLoads.run(iframe, preElement, options =>
+                loadExternalUrl(iframe, externalUrl, settings, options)), { source: import.meta.url, operation: 'renderHtmlInIframe' });
         } else {
             if (settings.variablesCore?.enabled && typeof replaceXbGetVarInString === 'function') {
                 try {
@@ -600,52 +578,35 @@ export function renderHtmlInIframe(htmlContent, container, preElement) {
 
         return iframe;
     } catch (err) {
-        if (wrapper) removeRenderedWrapper(wrapper);
-        preElement.removeAttribute(IFRAME_SOURCE);
         console.error('[iframeRenderer] 渲染失败:', err);
         return null;
     }
 }
 
-function releaseWrapperFrames(wrapper) {
-    for (const iframe of wrapper.querySelectorAll('iframe.xiaobaix-iframe')) {
-        winMap.delete(iframe.contentWindow);
-        releaseIframeBlob(iframe);
-        iframe.remove();
-    }
+function releaseBlock(iframe) {
+    externalLoads.cancel(iframe);
+    winMap.delete(iframe.contentWindow);
+    releaseIframeBlob(iframe);
 }
 
-function removeRenderedWrapper(wrapper) {
-    releaseWrapperFrames(wrapper);
-    wrapper.remove();
+function blockPolicy(messageElement, forceFinal = true) {
+    const settings = getSettings();
+    if (!settings.enabled || settings.renderEnabled === false) return null;
+    const { chat, streamingProcessor } = getContext();
+    const mesId = Number(messageElement.closest('.mes')?.getAttribute('mesid'));
+    // Streaming can create a temporary closing fence. Don't offer to run it.
+    const streaming = streamingProcessor?.messageId === mesId && !streamingProcessor.isFinished;
+    return {
+        ready: !streaming && (forceFinal || !isGenerating || mesId !== chat.length - 1),
+        auto: isMessageInRenderWindow(settings, mesId, chat.length),
+    };
 }
 
 export function processCodeBlocks(messageElement, forceFinal = true) {
-    const settings = getSettings();
-    if (!settings.enabled || settings.renderEnabled === false) return;
-
     try {
-        const { chat, streamingProcessor } = getContext();
-        const mesId = Number(messageElement.closest('.mes')?.getAttribute('mesid'));
-        // A stream's temporary closing fence is indistinguishable from a
-        // finished block in the DOM. Even a full rescan must wait for that floor.
-        const streaming = streamingProcessor?.messageId === mesId && !streamingProcessor.isFinished;
-        const mayMount = !streaming && (forceFinal || !isGenerating || mesId !== chat.length - 1)
-            && isMessageInRenderWindow(settings, mesId, chat.length);
-
-        for (const code of messageElement.querySelectorAll('pre > code')) {
-            const pre = code.parentElement;
-            const previous = pre.previousElementSibling;
-            const wrapper = previous?.matches(RENDERED_WRAPPER) ? previous : null;
-            // Also classify messages already on screen when rendering is enabled.
-            if (!markIframeSource(code) || !mayMount) {
-                if (wrapper) removeRenderedWrapper(wrapper);
-                continue;
-            }
-            const html = code.textContent || '';
-            if (wrapper && wrapper.dataset.xbHash === djb2(html) && wrapper.querySelector('iframe.xiaobaix-iframe')) continue;
-            renderHtmlInIframe(html, pre.parentNode, pre);
-        }
+        const policy = blockPolicy(messageElement, forceFinal);
+        if (!policy) return;
+        for (const code of messageElement.querySelectorAll('pre > code')) historyViews.reconcile(code, policy);
     } catch (err) {
         console.error('[iframeRenderer] processCodeBlocks 失败:', err);
     }
@@ -654,31 +615,47 @@ export function processCodeBlocks(messageElement, forceFinal = true) {
 export function processExistingMessages() {
     const settings = getSettings();
     if (!settings.enabled || settings.renderEnabled === false) return;
+    externalLoads.prune();
     document.querySelectorAll('#chat .mes[mesid] .mes_text').forEach(el => processCodeBlocks(el));
 }
 
-export function processMessageById(messageId, forceFinal = true) {
+function renderHistory() {
+    preserveHistoryPosition(document.getElementById('chat'), processExistingMessages);
+}
+
+function refreshMessage(messageId, forceFinal = true) {
+    externalLoads.prune();
     const messageElement = document.querySelector(`#chat .mes[mesid="${messageId}"] .mes_text`);
-    if (!messageElement) return;
+    if (!messageElement) return false;
     processCodeBlocks(messageElement, forceFinal);
-    shrinkRenderedWindow();
+    return true;
+}
+
+export function processMessageById(messageId, forceFinal = true) {
+    if (refreshMessage(messageId, forceFinal)) shrinkRenderedWindow();
 }
 
 export function invalidateAll() {
+    externalLoads.reset();
+    historyViews.reset();
     clearLivePageInspection();
-    document.querySelectorAll(RENDERED_WRAPPER).forEach(removeRenderedWrapper);
+    document.querySelectorAll(CODE_VIEW_SELECTOR).forEach(historyViews.remove);
     clearBlobCaches();
     winMap = new WeakMap();
-    lastHeights = new WeakMap();
+    heightUpdates.reset();
 }
 
 function shrinkRenderedWindow() {
     const settings = getSettings();
     if (!settings.enabled || settings.renderEnabled === false) return;
     const { chat } = getContext();
-    for (const wrapper of document.querySelectorAll(`#chat .mes_text ${RENDERED_WRAPPER}`)) {
+    for (const iframe of document.querySelectorAll(`#chat .mes_text ${CODE_VIEW_SELECTOR} > iframe.xiaobaix-iframe`)) {
+        const wrapper = iframe.parentElement;
         const mesId = Number(wrapper.closest('.mes')?.getAttribute('mesid'));
-        if (!isMessageInRenderWindow(settings, mesId, chat.length)) removeRenderedWrapper(wrapper);
+        if (isMessageInRenderWindow(settings, mesId, chat.length)) continue;
+        const pre = wrapper.nextElementSibling;
+        if (pre?.matches('pre')) historyViews.refresh(pre);
+        else historyViews.remove(wrapper);
     }
 }
 
@@ -729,6 +706,11 @@ export function initRenderer() {
     });
     
     events.on(event_types.MESSAGE_DELETED, processExistingMessages);
+
+    // The host replaces this message's body without changing the render window.
+    events.on(event_types.MESSAGE_REASONING_DELETED, messageId => {
+        refreshMessage(messageId);
+    });
     
     events.on(event_types.MESSAGE_SWIPED, (data) => {
         setTimeout(() => {
@@ -757,13 +739,11 @@ export function initRenderer() {
         }, 10);
     });
     
-    events.on(event_types.MORE_MESSAGES_LOADED, processExistingMessages);
+    events.on(event_types.MORE_MESSAGES_LOADED, renderHistory);
     events.on(event_types.CHAT_CHANGED, () => {
         isGenerating = false;
         invalidateAll();
-        setTimeout(() => {
-            processExistingMessages();
-        }, 100);
+        setTimeout(renderHistory, 100);
     });
     
     if (!messageListenerBound) {
@@ -772,7 +752,7 @@ export function initRenderer() {
         messageListenerBound = true;
     }
     
-    processExistingMessages();
+    renderHistory();
 }
 
 export function cleanupRenderer() {
@@ -792,9 +772,6 @@ export function cleanupRenderer() {
     invalidateAll();
     stopLivePageInspection();
     isGenerating = false;
-    pendingHeight = null;
-    pendingRec = null;
-    lastApplyTs = 0;
 }
 
 export function isCurrentlyGenerating() {
