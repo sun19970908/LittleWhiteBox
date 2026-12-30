@@ -1,4 +1,6 @@
-import { extension_settings, getContext } from "../../../../extensions.js";
+import { DOMPurify } from '../../../../../lib.js';
+import { extension_settings, getContext } from '../../../../extensions.js';
+import { IFRAME_SOURCE, extractExternalUrl, isMessageInRenderWindow, markFormattedCode, markIframeSource } from './iframe-renderer/code-blocks.js';
 import { createModuleEvents, event_types } from "../core/event-manager.js";
 import { EXT_ID } from "../core/constants.js";
 import { xbLog, CacheRegistry } from "../core/debug-core.js";
@@ -13,6 +15,8 @@ import { startLivePageInspection, clearLivePageInspection, stopLivePageInspectio
 
 const MODULE_ID = 'iframeRenderer';
 const events = createModuleEvents(MODULE_ID);
+const FORMAT_HOOK = 'afterSanitizeAttributes';
+const RENDERED_WRAPPER = '.xiaobaix-iframe-wrapper[data-xb-hash]';
 
 let isGenerating = false;
 // Reformatting a message removes its old iframe without calling our renderer.
@@ -49,47 +53,12 @@ function getSettings() {
     return extension_settings[EXT_ID] || {};
 }
 
-function ensureHideCodeStyle(enable) {
-    const id = 'xiaobaix-hide-code';
-    const old = document.getElementById(id);
-    if (!enable) {
-        old?.remove();
-        return;
-    }
-    if (old) return;
-    const hideCodeStyle = document.createElement('style');
-    hideCodeStyle.id = id;
-    hideCodeStyle.textContent = `
-        .xiaobaix-active .mes_text pre { display: none !important; }
-        .xiaobaix-active .mes_text pre.xb-show { display: block !important; }
-    `;
-    document.head.appendChild(hideCodeStyle);
-}
-
-function setActiveClass(enable) {
-    document.body.classList.toggle('xiaobaix-active', !!enable);
-}
-
 function djb2(str) {
     let h = 5381;
     for (let i = 0; i < str.length; i++) {
         h = ((h << 5) + h) ^ str.charCodeAt(i);
     }
     return (h >>> 0).toString(16);
-}
-
-export function shouldRenderCodeBlock(codeBlock) {
-    if (!codeBlock) return false;
-    const content = (codeBlock.textContent || '').trim();
-    if (!content) return false;
-    if (extractExternalUrl(content)) return true;
-    const lower = content.toLowerCase();
-    if (lower.includes('<!doctype') || lower.includes('<html') || lower.includes('<script')) return true;
-
-    // 支持直接输出的 HTML 片段，而不要求必须是完整的 <html> 文档。
-    // 这样像 <div>...</div>、<style>...</style><div>...</div>、<svg>...</svg> 也能进入 iframe 渲染。
-    const fragmentStartPattern = /^\s*(?:<!--[\s\S]*?-->\s*)*<(?:style|link|meta|svg|iframe|canvas|img|video|audio|picture|div|section|main|article|header|footer|nav|aside|p|span|button|input|textarea|select|label|ul|ol|li|table|thead|tbody|tr|td|th|form|figure|figcaption|details|summary|dialog|h[1-6])\b/i;
-    return fragmentStartPattern.test(content);
 }
 
 function generateUniqueId() {
@@ -159,15 +128,6 @@ function buildResourceHints(html) {
         preload += `<link rel="preload" as="image" href="${img}" crossorigin fetchpriority="high">`;
     }
     return hints + preload;
-}
-
-function extractExternalUrl(content) {
-    const trimmed = (content || '').trim();
-    if (!trimmed) return null;
-    if (/^https?:\/\/[^\s]+$/i.test(trimmed)) return trimmed;
-    const match = trimmed.match(/<!--\s*xb-src:\s*(https?:\/\/[^\s>]+)\s*-->/i);
-    if (match) return match[1];
-    return null;
 }
 
 async function fetchExternalHtml(url, signal) {
@@ -445,9 +405,9 @@ export function mountLeasedIframeRuntime({ source, signal }) {
     }
 }
 
-function getOrCreateWrapper(preEl) {
+function getOrCreateWrapper(preEl, selector = '.xiaobaix-iframe-wrapper') {
     let wrapper = preEl.previousElementSibling;
-    if (!wrapper || !wrapper.classList.contains('xiaobaix-iframe-wrapper')) {
+    if (!wrapper?.matches(selector)) {
         wrapper = document.createElement('div');
         wrapper.className = 'xiaobaix-iframe-wrapper';
         wrapper.style.cssText = 'margin:0;';
@@ -606,21 +566,17 @@ function handleIframeMessage(event) {
 
 export function renderHtmlInIframe(htmlContent, container, preElement) {
     const settings = getSettings();
+    let wrapper;
     try {
         const originalHash = djb2(htmlContent);
         const externalUrl = extractExternalUrl(htmlContent);
         const iframe = createRenderIframe();
         
-        const wrapper = getOrCreateWrapper(preElement);
-        wrapper.querySelectorAll('.xiaobaix-iframe').forEach(old => {
-            try { old.src = 'about:blank'; } catch (e) { console.warn({ source: import.meta.url, operation: "renderHtmlInIframe" }, e); }
-            releaseIframeBlob(old);
-            old.remove();
-        });
-
+        wrapper = getOrCreateWrapper(preElement, RENDERED_WRAPPER);
+        releaseWrapperFrames(wrapper);
+        wrapper.dataset.xbHash = originalHash;
         wrapper.appendChild(iframe);
-        preElement.classList.remove('xb-show');
-        preElement.style.display = 'none';
+        preElement.toggleAttribute(IFRAME_SOURCE, true);
         registerIframeMapping(iframe, wrapper);
 
         if (externalUrl) {
@@ -642,51 +598,54 @@ export function renderHtmlInIframe(htmlContent, container, preElement) {
             } catch (e) { console.warn({ source: import.meta.url, operation: "renderHtmlInIframe" }, e); }
         }
 
-        preElement.dataset.xbFinal = 'true';
-        preElement.dataset.xbHash = originalHash;
-
         return iframe;
     } catch (err) {
+        if (wrapper) removeRenderedWrapper(wrapper);
+        preElement.removeAttribute(IFRAME_SOURCE);
         console.error('[iframeRenderer] 渲染失败:', err);
         return null;
     }
 }
 
+function releaseWrapperFrames(wrapper) {
+    for (const iframe of wrapper.querySelectorAll('iframe.xiaobaix-iframe')) {
+        winMap.delete(iframe.contentWindow);
+        releaseIframeBlob(iframe);
+        iframe.remove();
+    }
+}
+
+function removeRenderedWrapper(wrapper) {
+    releaseWrapperFrames(wrapper);
+    wrapper.remove();
+}
+
 export function processCodeBlocks(messageElement, forceFinal = true) {
     const settings = getSettings();
-    if (!settings.enabled) return;
-    if (settings.renderEnabled === false) return;
-    
-    try {
-        const codeBlocks = messageElement.querySelectorAll('pre > code');
-        const ctx = getContext();
-        const lastId = ctx.chat?.length - 1;
-        const mesEl = messageElement.closest('.mes');
-        const mesId = mesEl ? Number(mesEl.getAttribute('mesid')) : null;
-        
-        if (isGenerating && mesId === lastId && !forceFinal) return;
-        
-        codeBlocks.forEach(codeBlock => {
-            const preElement = codeBlock.parentElement;
-            const should = shouldRenderCodeBlock(codeBlock);
-            const html = codeBlock.textContent || '';
-            const hash = djb2(html);
-            const externalUrl = extractExternalUrl(html);
-            const isFinal = preElement.dataset.xbFinal === 'true';
-            const same = preElement.dataset.xbHash === hash;
+    if (!settings.enabled || settings.renderEnabled === false) return;
 
-            if (!externalUrl && isFinal && same) return;
-            
-            if (should) {
-                renderHtmlInIframe(html, preElement.parentNode, preElement);
-            } else {
-                preElement.classList.add('xb-show');
-                preElement.removeAttribute('data-xbfinal');
-                preElement.removeAttribute('data-xbhash');
-                preElement.style.display = '';
+    try {
+        const { chat, streamingProcessor } = getContext();
+        const mesId = Number(messageElement.closest('.mes')?.getAttribute('mesid'));
+        // A stream's temporary closing fence is indistinguishable from a
+        // finished block in the DOM. Even a full rescan must wait for that floor.
+        const streaming = streamingProcessor?.messageId === mesId && !streamingProcessor.isFinished;
+        const mayMount = !streaming && (forceFinal || !isGenerating || mesId !== chat.length - 1)
+            && isMessageInRenderWindow(settings, mesId, chat.length);
+
+        for (const code of messageElement.querySelectorAll('pre > code')) {
+            const pre = code.parentElement;
+            const previous = pre.previousElementSibling;
+            const wrapper = previous?.matches(RENDERED_WRAPPER) ? previous : null;
+            // Also classify messages already on screen when rendering is enabled.
+            if (!markIframeSource(code) || !mayMount) {
+                if (wrapper) removeRenderedWrapper(wrapper);
+                continue;
             }
-            preElement.dataset.xiaobaixBound = 'true';
-        });
+            const html = code.textContent || '';
+            if (wrapper && wrapper.dataset.xbHash === djb2(html) && wrapper.querySelector('iframe.xiaobaix-iframe')) continue;
+            renderHtmlInIframe(html, pre.parentNode, pre);
+        }
     } catch (err) {
         console.error('[iframeRenderer] processCodeBlocks 失败:', err);
     }
@@ -694,156 +653,43 @@ export function processCodeBlocks(messageElement, forceFinal = true) {
 
 export function processExistingMessages() {
     const settings = getSettings();
-    if (!settings.enabled) return;
-    document.querySelectorAll('.mes_text').forEach(el => processCodeBlocks(el, true));
-    try { shrinkRenderedWindowFull(); } catch (e) { console.warn({ source: import.meta.url, operation: "processExistingMessages" }, e); }
+    if (!settings.enabled || settings.renderEnabled === false) return;
+    document.querySelectorAll('#chat .mes[mesid] .mes_text').forEach(el => processCodeBlocks(el));
 }
 
 export function processMessageById(messageId, forceFinal = true) {
-    const messageElement = document.querySelector(`div.mes[mesid="${messageId}"] .mes_text`);
+    const messageElement = document.querySelector(`#chat .mes[mesid="${messageId}"] .mes_text`);
     if (!messageElement) return;
     processCodeBlocks(messageElement, forceFinal);
-    try { shrinkRenderedWindowForLastMessage(); } catch (e) { console.warn({ source: import.meta.url, operation: "processMessageById" }, e); }
-}
-
-export function invalidateMessage(messageId) {
-    const el = document.querySelector(`div.mes[mesid="${messageId}"] .mes_text`);
-    if (!el) return;
-    el.querySelectorAll('.xiaobaix-iframe-wrapper').forEach(w => {
-        w.querySelectorAll('.xiaobaix-iframe').forEach(ifr => {
-            try { ifr.src = 'about:blank'; } catch (e) { console.warn({ source: import.meta.url, operation: "invalidateMessage" }, e); }
-            releaseIframeBlob(ifr);
-        });
-        w.remove();
-    });
-    el.querySelectorAll('pre').forEach(pre => {
-        pre.classList.remove('xb-show');
-        pre.removeAttribute('data-xbfinal');
-        pre.removeAttribute('data-xbhash');
-        delete pre.dataset.xbFinal;
-        delete pre.dataset.xbHash;
-        pre.style.display = '';
-        delete pre.dataset.xiaobaixBound;
-    });
+    shrinkRenderedWindow();
 }
 
 export function invalidateAll() {
     clearLivePageInspection();
-    document.querySelectorAll('.xiaobaix-iframe-wrapper').forEach(w => {
-        w.querySelectorAll('.xiaobaix-iframe').forEach(ifr => {
-            try { ifr.src = 'about:blank'; } catch (e) { console.warn({ source: import.meta.url, operation: "invalidateAll" }, e); }
-            releaseIframeBlob(ifr);
-        });
-        w.remove();
-    });
-    document.querySelectorAll('.mes_text pre').forEach(pre => {
-        pre.classList.remove('xb-show');
-        pre.removeAttribute('data-xbfinal');
-        pre.removeAttribute('data-xbhash');
-        delete pre.dataset.xbFinal;
-        delete pre.dataset.xbHash;
-        delete pre.dataset.xiaobaixBound;
-        pre.style.display = '';
-    });
+    document.querySelectorAll(RENDERED_WRAPPER).forEach(removeRenderedWrapper);
     clearBlobCaches();
     winMap = new WeakMap();
     lastHeights = new WeakMap();
 }
 
-function shrinkRenderedWindowForLastMessage() {
+function shrinkRenderedWindow() {
     const settings = getSettings();
-    if (!settings.enabled) return;
-    if (settings.renderEnabled === false) return;
-    const max = Number.isFinite(settings.maxRenderedMessages) && settings.maxRenderedMessages > 0
-        ? settings.maxRenderedMessages
-        : 0;
-    if (max <= 0) return;
-    const ctx = getContext?.();
-    const chatArr = ctx?.chat;
-    if (!Array.isArray(chatArr) || chatArr.length === 0) return;
-    const lastId = chatArr.length - 1;
-    if (lastId < 0) return;
-    const keepFrom = Math.max(0, lastId - max + 1);
-    const mesList = document.querySelectorAll('div.mes');
-    for (const mes of mesList) {
-        const mesIdAttr = mes.getAttribute('mesid');
-        if (mesIdAttr == null) continue;
-        const mesId = Number(mesIdAttr);
-        if (!Number.isFinite(mesId)) continue;
-        if (mesId >= keepFrom) break;
-        const mesText = mes.querySelector('.mes_text');
-        if (!mesText) continue;
-        mesText.querySelectorAll('.xiaobaix-iframe-wrapper').forEach(w => {
-            w.querySelectorAll('.xiaobaix-iframe').forEach(ifr => {
-                try { ifr.src = 'about:blank'; } catch (e) { console.warn({ source: import.meta.url, operation: "shrinkRenderedWindowForLastMessage" }, e); }
-                releaseIframeBlob(ifr);
-            });
-            w.remove();
-        });
-        mesText.querySelectorAll('pre[data-xiaobaix-bound="true"]').forEach(pre => {
-            pre.classList.remove('xb-show');
-            pre.removeAttribute('data-xbfinal');
-            pre.removeAttribute('data-xbhash');
-            delete pre.dataset.xbFinal;
-            delete pre.dataset.xbHash;
-            delete pre.dataset.xiaobaixBound;
-            pre.style.display = '';
-        });
-    }
-}
-
-function shrinkRenderedWindowFull() {
-    const settings = getSettings();
-    if (!settings.enabled) return;
-    if (settings.renderEnabled === false) return;
-    const max = Number.isFinite(settings.maxRenderedMessages) && settings.maxRenderedMessages > 0
-        ? settings.maxRenderedMessages
-        : 0;
-    if (max <= 0) return;
-    const ctx = getContext?.();
-    const chatArr = ctx?.chat;
-    if (!Array.isArray(chatArr) || chatArr.length === 0) return;
-    const lastId = chatArr.length - 1;
-    const keepFrom = Math.max(0, lastId - max + 1);
-    const mesList = document.querySelectorAll('div.mes');
-    for (const mes of mesList) {
-        const mesIdAttr = mes.getAttribute('mesid');
-        if (mesIdAttr == null) continue;
-        const mesId = Number(mesIdAttr);
-        if (!Number.isFinite(mesId)) continue;
-        if (mesId >= keepFrom) continue;
-        const mesText = mes.querySelector('.mes_text');
-        if (!mesText) continue;
-        mesText.querySelectorAll('.xiaobaix-iframe-wrapper').forEach(w => {
-            w.querySelectorAll('.xiaobaix-iframe').forEach(ifr => {
-                try { ifr.src = 'about:blank'; } catch (e) { console.warn({ source: import.meta.url, operation: "shrinkRenderedWindowFull" }, e); }
-                releaseIframeBlob(ifr);
-            });
-            w.remove();
-        });
-        mesText.querySelectorAll('pre[data-xiaobaix-bound="true"]').forEach(pre => {
-            pre.classList.remove('xb-show');
-            pre.removeAttribute('data-xbfinal');
-            pre.removeAttribute('data-xbhash');
-            delete pre.dataset.xbFinal;
-            delete pre.dataset.xbHash;
-            delete pre.dataset.xiaobaixBound;
-            pre.style.display = '';
-        });
+    if (!settings.enabled || settings.renderEnabled === false) return;
+    const { chat } = getContext();
+    for (const wrapper of document.querySelectorAll(`#chat .mes_text ${RENDERED_WRAPPER}`)) {
+        const mesId = Number(wrapper.closest('.mes')?.getAttribute('mesid'));
+        if (!isMessageInRenderWindow(settings, mesId, chat.length)) removeRenderedWrapper(wrapper);
     }
 }
 
 export function initRenderer() {
     const settings = getSettings();
-    if (!settings.enabled) return;
-    
+    if (!settings.enabled || settings.renderEnabled === false || events.count()) return;
+
     try { xbLog.info(MODULE_ID, 'initRenderer'); } catch (error) { console.warn({ source: import.meta.url, operation: 'initRenderer' }, error); }
-    
-    if (settings.renderEnabled !== false) {
-        ensureHideCodeStyle(true);
-        setActiveClass(true);
-    }
-    
+    DOMPurify.addHook(FORMAT_HOOK, markFormattedCode);
+    document.body.classList.add('xiaobaix-active');
+
     events.on(event_types.GENERATION_STARTED, () => {
         isGenerating = true;
     });
@@ -882,12 +728,7 @@ export function initRenderer() {
         }
     });
     
-    events.on(event_types.MESSAGE_DELETED, (data) => {
-        const messageId = typeof data === 'object' ? data.messageId : data;
-        if (messageId != null) {
-            invalidateMessage(messageId);
-        }
-    });
+    events.on(event_types.MESSAGE_DELETED, processExistingMessages);
     
     events.on(event_types.MESSAGE_SWIPED, (data) => {
         setTimeout(() => {
@@ -916,6 +757,7 @@ export function initRenderer() {
         }, 10);
     });
     
+    events.on(event_types.MORE_MESSAGES_LOADED, processExistingMessages);
     events.on(event_types.CHAT_CHANGED, () => {
         isGenerating = false;
         invalidateAll();
@@ -930,7 +772,7 @@ export function initRenderer() {
         messageListenerBound = true;
     }
     
-    setTimeout(processExistingMessages, 100);
+    processExistingMessages();
 }
 
 export function cleanupRenderer() {
@@ -940,20 +782,13 @@ export function cleanupRenderer() {
         window.removeEventListener('message', handleIframeMessage);
         messageListenerBound = false;
     }
-    
-    ensureHideCodeStyle(false);
-    setActiveClass(false);
-    
-    document.querySelectorAll('pre[data-xiaobaix-bound="true"]').forEach(pre => {
-        pre.classList.remove('xb-show');
-        pre.removeAttribute('data-xbfinal');
-        pre.removeAttribute('data-xbhash');
-        delete pre.dataset.xbFinal;
-        delete pre.dataset.xbHash;
-        pre.style.display = '';
-        delete pre.dataset.xiaobaixBound;
-    });
-    
+
+    DOMPurify.removeHook(FORMAT_HOOK, markFormattedCode);
+    document.body.classList.remove('xiaobaix-active');
+    for (const pre of document.querySelectorAll(`#chat .mes_text pre[${IFRAME_SOURCE}]`)) {
+        pre.removeAttribute(IFRAME_SOURCE);
+    }
+
     invalidateAll();
     stopLivePageInspection();
     isGenerating = false;
@@ -965,5 +800,3 @@ export function cleanupRenderer() {
 export function isCurrentlyGenerating() {
     return isGenerating;
 }
-
-export { shrinkRenderedWindowFull, shrinkRenderedWindowForLastMessage };

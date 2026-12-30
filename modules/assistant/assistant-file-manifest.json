@@ -273,7 +273,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/docs/user/render.md",
       "relativePath": "docs/user/render.md",
       "extension": ".md",
-      "sizeBytes": 11189
+      "sizeBytes": 11382
     },
     {
       "source": "littlewhitebox",
@@ -476,14 +476,14 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/integrations/tauritavern/features/iframe-renderer/index.js",
       "relativePath": "integrations/tauritavern/features/iframe-renderer/index.js",
       "extension": ".js",
-      "sizeBytes": 1749
+      "sizeBytes": 1809
     },
     {
       "source": "littlewhitebox",
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/integrations/tauritavern/features/iframe-renderer/runtime-claims.js",
       "relativePath": "integrations/tauritavern/features/iframe-renderer/runtime-claims.js",
       "extension": ".js",
-      "sizeBytes": 692
+      "sizeBytes": 560
     },
     {
       "source": "littlewhitebox",
@@ -4116,7 +4116,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/card-workspace/skill/references/xiaobaix-capabilities.md",
       "relativePath": "modules/card-workspace/skill/references/xiaobaix-capabilities.md",
       "extension": ".md",
-      "sizeBytes": 35511
+      "sizeBytes": 35572
     },
     {
       "source": "littlewhitebox",
@@ -7861,7 +7861,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/iframe-renderer.js",
       "relativePath": "modules/iframe-renderer.js",
       "extension": ".js",
-      "sizeBytes": 38070
+      "sizeBytes": 31599
     },
     {
       "source": "littlewhitebox",
@@ -7869,6 +7869,13 @@
       "relativePath": "modules/iframe-renderer/assistant-api.ts",
       "extension": ".ts",
       "sizeBytes": 1582
+    },
+    {
+      "source": "littlewhitebox",
+      "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/iframe-renderer/code-blocks.js",
+      "relativePath": "modules/iframe-renderer/code-blocks.js",
+      "extension": ".js",
+      "sizeBytes": 1869
     },
     {
       "source": "littlewhitebox",
@@ -25487,7 +25494,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/plugin-entry.js",
       "relativePath": "plugin-entry.js",
       "extension": ".js",
-      "sizeBytes": 64838
+      "sizeBytes": 64705
     },
     {
       "source": "littlewhitebox",
@@ -26467,7 +26474,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/style.css",
       "relativePath": "style.css",
       "extension": ".css",
-      "sizeBytes": 16238
+      "sizeBytes": 16274
     },
     {
       "source": "littlewhitebox",
