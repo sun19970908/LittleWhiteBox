@@ -217,7 +217,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/docs/user/assistant.md",
       "relativePath": "docs/user/assistant.md",
       "extension": ".md",
-      "sizeBytes": 17256
+      "sizeBytes": 17337
     },
     {
       "source": "littlewhitebox",
@@ -25571,7 +25571,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/package.json",
       "relativePath": "package.json",
       "extension": ".json",
-      "sizeBytes": 3226
+      "sizeBytes": 3227
     },
     {
       "source": "littlewhitebox",
