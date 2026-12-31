@@ -9,6 +9,11 @@ import { acceptDelivery, attachSignature, checkOrigin, commitOutputs, localMain 
 import { outputFiles } from './artifacts.mjs';
 import { generated } from './targets.mjs';
 
+// Keep fixture revisions different lengths: Git on Windows can miss a same-size
+// replacement within one timestamp second and leave the old blob in the index.
+const oldContent = 'old';
+const newContent = 'fresh build';
+
 function checkout(t) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lwb-receive-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -22,15 +27,15 @@ function checkout(t) {
     git('config', 'user.email', 'fixture@example.invalid');
     write(path.join(root, '.gitignore'), '/output/\n');
     write(path.join(root, 'source.js'), 'source');
-    write(path.join(root, 'dist/old.js'), 'old');
-    write(path.join(root, generated.identity), 'old');
+    write(path.join(root, 'dist/old.js'), oldContent);
+    write(path.join(root, generated.identity), oldContent);
     git('add', '.');
     git('commit', '--quiet', '--no-gpg-sign', '-m', 'fixture');
     const sha = cleanRevision(root);
     const stage = path.join(root, 'output/stage');
     const directory = path.join(root, 'output/cloud-package');
     const targets = ['dist/manifest.json', 'dist/host/plugin.js', 'dist/server/runtime.json', ...Object.values(generated)];
-    for (const file of targets) write(path.join(stage, file), 'new');
+    for (const file of targets) write(path.join(stage, file), newContent);
     exportCandidate(root, stage, outputFiles(stage));
     return { root, directory, sha, targets, write, git };
 }
@@ -91,7 +96,7 @@ test('only the matching outputs commit can advance a clean main', t => {
     assert.equal(localMain(local), source);
     receive();
     assert.equal(localMain(local), delivery);
-    for (const file of targets) assert.equal(fs.readFileSync(path.join(local, file), 'utf8'), 'new');
+    for (const file of targets) assert.equal(fs.readFileSync(path.join(local, file), 'utf8'), newContent);
     assert.equal(fs.existsSync(path.join(local, 'dist/old.js')), false);
 });
 
@@ -100,10 +105,10 @@ test('only the matching outputs commit can advance a clean main', t => {
 test('a verified package replaces dist and only generator-owned files', t => {
     const { root, directory, sha, targets } = checkout(t);
     const backup = installCandidate(root, directory, sha);
-    for (const file of targets) assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), 'new');
+    for (const file of targets) assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), newContent);
     assert.equal(fs.existsSync(path.join(root, 'dist/old.js')), false);
-    assert.equal(fs.readFileSync(path.join(backup, 'dist/old.js'), 'utf8'), 'old');
-    assert.equal(fs.readFileSync(path.join(backup, generated.identity), 'utf8'), 'old');
+    assert.equal(fs.readFileSync(path.join(backup, 'dist/old.js'), 'utf8'), oldContent);
+    assert.equal(fs.readFileSync(path.join(backup, generated.identity), 'utf8'), oldContent);
     assert.equal(fs.readFileSync(path.join(root, 'source.js'), 'utf8'), 'source');
 });
 
@@ -116,7 +121,7 @@ test('a stale, modified or out-of-scope package stops before installation', t =>
     const entry = path.join(directory, 'files/dist/host/plugin.js');
     write(entry, 'corrupt');
     assert.throws(receive);
-    write(entry, 'new');
+    write(entry, newContent);
     const extra = path.join(directory, 'files/source.js');
     write(extra, 'unexpected');
     assert.throws(receive);
@@ -129,7 +134,7 @@ test('a stale, modified or out-of-scope package stops before installation', t =>
     git('commit', '--quiet', '--no-gpg-sign', '-m', 'next');
     assert.throws(receive);
     assert.equal(fs.readFileSync(draft, 'utf8'), 'draft');
-    assert.equal(fs.readFileSync(path.join(root, 'dist/old.js'), 'utf8'), 'old');
-    assert.equal(fs.readFileSync(path.join(root, generated.identity), 'utf8'), 'old');
+    assert.equal(fs.readFileSync(path.join(root, 'dist/old.js'), 'utf8'), oldContent);
+    assert.equal(fs.readFileSync(path.join(root, generated.identity), 'utf8'), oldContent);
     assert.equal(fs.readFileSync(path.join(root, 'source.js'), 'utf8'), 'source');
 });
